@@ -1,0 +1,115 @@
+# Magic Carpet desktop
+
+Pays out your [Magic Carpet](https://magic-carpet.brainstorm.world) bounties
+from your own machine. Your nsec never reaches a server.
+
+Magic Carpet is a Nostr bounty marketplace. Until now, an issuer who wanted
+unattended payouts had to hand their Nostr secret key to the instance operator.
+This app removes that step. The website still creates DLists and bounties; this
+app watches for claims and pays them.
+
+## What it does
+
+1. Holds your Nostr key (nsec) in the OS keychain.
+2. Holds a Lightning wallet connection — NWC (Nostr Wallet Connect, NIP-47 — a
+   connection string that lets an app ask a wallet to pay) — in the same place.
+3. Keeps one websocket open to the instance relay and learns within seconds when
+   someone claims one of your bounties.
+4. Checks the claim against the web of trust and your spending limits, then zaps
+   the claimant.
+
+## Build and run
+
+Rust 1.88 or newer.
+
+```sh
+git clone <this repo>
+cd magic-carpet-desktop
+cargo run --release
+```
+
+Tests:
+
+```sh
+cargo nextest run     # or: cargo test
+```
+
+Linux needs GUI headers before the first build:
+
+```sh
+sudo apt-get install libx11-dev libxkbcommon-dev libxkbcommon-x11-dev \
+  libwayland-dev libxcursor-dev libxrandr-dev libxi-dev libgl1-mesa-dev pkg-config
+```
+
+## First run
+
+**Step 1 — identity.** Paste an nsec, or generate one. A new identity has rank 0
+everywhere and cannot claim anything until somebody vouches for it, so the app
+shows you the npub to send to a voucher.
+
+**Step 2 — wallet.** Paste an existing `nostr+walletconnect://` URI, or let the
+app open a hosted [Coinos](https://coinos.io) wallet. Coinos holds the funds, so
+keep the balance small. Migrating to Alby Hub later is one paste.
+
+Then, on the home screen:
+
+1. Set the **rank author** — the hex pubkey whose kind-30382 score events decide
+   who is trustworthy. Without one, nothing gets paid.
+2. Set your **per-payment** and **per-day** sat limits.
+3. Arm **auto-pay** globally, then arm each bounty you want paid automatically.
+   Both switches must be on. Unchecking the global one halts everything at once.
+4. Optionally press **write my lightning address to my profile**, which merges
+   `lud16` into your existing kind-0 without disturbing your name or picture.
+
+## Security model
+
+- **Keys never leave the machine.** The nsec and the NWC URI live in the OS
+  keychain (Keychain Services, Windows Credential Manager, or Secret Service).
+  Neither is written to a config file. Neither can reach a log line: both are
+  wrapped in a type whose `Debug` prints `<redacted>`.
+- **Settlement is the preimage.** When the wallet returns a preimage, the sats
+  moved and the payment is done. The kind-9735 zap receipt is confirmation that
+  arrives later, or never — a missing receipt never marks a payment failed.
+- **Trust is verified here, not asserted there.** Rank comes from a signed
+  kind-30382 event. This app fetches it from the relay and checks the signature
+  itself, so the server cannot talk it into paying somebody.
+- **Three gates, all local.** A claim is paid only when its rank clears the
+  bounty's minimum, the amount is inside both sat limits, and auto-pay is armed
+  globally *and* for that bounty. Refused claims appear in the list with their
+  rank and the reason. Nothing is dropped silently.
+- **The invoice is written down before it is paid.** If the wallet stops
+  answering mid-send, the record stays in `paying`, never `failed`, so a retry
+  cannot double-pay.
+
+The app does not sign you in to the Magic Carpet server at all. It reads public
+endpoints and writes to Nostr relays, so there is no session to steal.
+
+## Configuration
+
+Secrets are in the keychain. Everything else is plain JSON you can read and
+edit:
+
+| Platform | Path |
+|---|---|
+| macOS | `~/Library/Application Support/world.MagicCarpet.magic-carpet-desktop/config.json` |
+| Linux | `~/.config/magic-carpet-desktop/config.json` |
+| Windows | `%APPDATA%\MagicCarpet\magic-carpet-desktop\config\config.json` |
+
+The payment log (`payments.json`) sits next to it in the data directory. It
+holds every preimage. Back it up.
+
+## Limits of v0.1
+
+- One account, one wallet backend (NWC).
+- No bounty or DList creation. That stays on the website.
+- No embedded Lightning node. `ldk-node` and Ark fit behind the same
+  `LightningPayer` trait later.
+- No auto-updater, no tray icon, no code signing. macOS and Windows warn on
+  first launch.
+- Two server endpoints it calls do not exist yet (`payment-intent` and
+  `payment-result`). The app tolerates the 404 and pays anyway; those endpoints
+  only tighten the race against the server's own payer.
+
+## License
+
+MIT. See [LICENSE](LICENSE).

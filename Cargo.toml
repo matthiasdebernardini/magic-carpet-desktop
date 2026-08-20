@@ -1,0 +1,39 @@
+[package]
+name = "magic-carpet-desktop"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Local auto-payer for Magic Carpet bounties. The issuer's nsec never leaves the machine."
+repository = "https://github.com/matthiasdebernardini/magic-carpet-desktop"
+
+[dependencies]
+iced = { version = "0.14", features = ["tokio"] }
+nostr-sdk = "0.45"
+nwc = "0.45"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"] }
+reqwest = { version = "0.12", default-features = false, features = [
+    "json",
+    "rustls-tls",
+    "http2",
+    "charset",
+] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+keyring = "4"
+directories = "6"
+thiserror = "2"
+futures = "0.3"
+rand = "0.9"
+
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt", "macros"] }
+
+# crates.io breakage, not a preference: every arrayref release from 0.3.5 up is
+# yanked except 0.3.10, and 0.3.10 declares a dependency on "proc-macro1", which
+# does not exist. tiny-skia (iced's software renderer) needs arrayref ^0.3.6, so
+# the whole tree is unresolvable without this. The pinned rev is upstream's
+# master, which is a clean 0.3.9.
+# ponytail: drop this block the day arrayref publishes a working release.
+[patch.crates-io]
+arrayref = { git = "https://github.com/droundy/arrayref", rev = "f8d0299d863922db6c409d08098941e833b70d69" }
