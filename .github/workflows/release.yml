@@ -9,15 +9,137 @@ permissions:
   contents: write
 
 jobs:
-  build:
+  macos:
+    name: macOS universal app
+    runs-on: macos-latest
+    env:
+      DMG: dist/magic-carpet-${{ github.ref_name }}-macos-universal.dmg
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: macos-universal
+
+      - name: Test
+        run: cargo test --release --locked --target aarch64-apple-darwin
+
+      - name: Build both architectures
+        run: |
+          cargo build --release --locked --target aarch64-apple-darwin
+          cargo build --release --locked --target x86_64-apple-darwin
+
+      - name: Merge into one universal binary
+        run: |
+          mkdir -p dist
+          lipo -create -output dist/magic-carpet-desktop \
+            target/aarch64-apple-darwin/release/magic-carpet-desktop \
+            target/x86_64-apple-darwin/release/magic-carpet-desktop
+          lipo -info dist/magic-carpet-desktop
+
+      - name: Build the app bundle
+        env:
+          VERSION: ${{ github.ref_name }}
+        run: bash scripts/make-app.sh dist/magic-carpet-desktop dist
+
+      # The `secrets` context is not readable from a step `if:`, so the answer
+      # becomes a step output first.
+      - name: Look for signing credentials
+        id: signing
+        env:
+          MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+        run: |
+          if [ -n "$MACOS_CERT_P12" ] && [ -n "$MACOS_CERT_PASSWORD" ] \
+            && [ -n "$ASC_KEY_ID" ] && [ -n "$ASC_ISSUER_ID" ] && [ -n "$ASC_KEY_P8" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+            echo "Signing and notarizing this build."
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "No signing secrets. The build stays ad-hoc signed."
+          fi
+
+      - name: Import the Developer ID certificate
+        if: steps.signing.outputs.enabled == 'true'
+        env:
+          MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+        run: |
+          KEYCHAIN="$RUNNER_TEMP/build.keychain-db"
+          KEYCHAIN_PASSWORD=$(uuidgen)
+          echo "$MACOS_CERT_P12" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security import "$RUNNER_TEMP/cert.p12" -k "$KEYCHAIN" \
+            -P "$MACOS_CERT_PASSWORD" -T /usr/bin/codesign -T /usr/bin/security
+          security set-key-partition-list -S apple-tool:,apple:,codesign: \
+            -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN" > /dev/null
+          security list-keychains -d user -s "$KEYCHAIN" login.keychain-db
+          rm -f "$RUNNER_TEMP/cert.p12"
+          IDENTITY=$(security find-identity -v -p codesigning "$KEYCHAIN" \
+            | awk '/Developer ID Application/ { print $2; exit }')
+          if [ -z "$IDENTITY" ]; then
+            echo "The .p12 holds no Developer ID Application certificate." >&2
+            exit 1
+          fi
+          echo "SIGN_IDENTITY=$IDENTITY" >> "$GITHUB_ENV"
+
+      - name: Sign the app
+        if: steps.signing.outputs.enabled == 'true'
+        run: |
+          codesign --force --deep --options runtime --timestamp \
+            -s "$SIGN_IDENTITY" "dist/Magic Carpet.app"
+          codesign --verify --strict --verbose=2 "dist/Magic Carpet.app"
+
+      - name: Ad-hoc sign the app
+        if: steps.signing.outputs.enabled != 'true'
+        run: codesign --force --deep -s - "dist/Magic Carpet.app"
+
+      - name: Build the DMG
+        run: |
+          mkdir -p dist/dmg
+          cp -R "dist/Magic Carpet.app" dist/dmg/
+          ln -s /Applications dist/dmg/Applications
+          hdiutil create -volname "Magic Carpet" -srcfolder dist/dmg \
+            -fs HFS+ -format UDZO -ov "$DMG"
+
+      - name: Notarize and staple the DMG
+        if: steps.signing.outputs.enabled == 'true'
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+        run: |
+          codesign --force --timestamp -s "$SIGN_IDENTITY" "$DMG"
+          printf '%s' "$ASC_KEY_P8" > "$RUNNER_TEMP/asc.p8"
+          xcrun notarytool submit "$DMG" --wait \
+            --key "$RUNNER_TEMP/asc.p8" \
+            --key-id "$ASC_KEY_ID" \
+            --issuer "$ASC_ISSUER_ID"
+          rm -f "$RUNNER_TEMP/asc.p8"
+          xcrun stapler staple "$DMG"
+          xcrun stapler validate "$DMG"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: magic-carpet-macos-universal
+          path: dist/*.dmg
+
+  binaries:
     name: ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: macos-latest
-            target: aarch64-apple-darwin
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
           - os: windows-latest
@@ -67,7 +189,7 @@ jobs:
           path: dist/*
 
   release:
-    needs: build
+    needs: [macos, binaries]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
@@ -75,7 +197,6 @@ jobs:
           path: dist
           merge-multiple: true
 
-      # No code signing yet. macOS and Windows will both warn on first launch.
       - uses: softprops/action-gh-release@v2
         with:
           files: dist/*

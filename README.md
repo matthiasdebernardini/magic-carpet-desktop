@@ -8,6 +8,20 @@ unattended payouts had to hand their Nostr secret key to the instance operator.
 This app removes that step. The website still creates DLists and bounties; this
 app watches for claims and pays them.
 
+## Download (macOS)
+
+Get the DMG from the
+[latest release](https://github.com/matthiasdebernardini/magic-carpet-desktop/releases/latest).
+It runs on both Apple silicon and Intel Macs, macOS 12 or newer.
+
+1. Download `magic-carpet-<version>-macos-universal.dmg`.
+2. Open the DMG and drag **Magic Carpet** onto **Applications**.
+3. Open Magic Carpet from Applications.
+
+If the release is not signed yet, macOS blocks the first launch. Open System
+Settings → Privacy & Security, scroll to the message about Magic Carpet, and
+press **Open Anyway**. macOS 15 removed the old right-click → Open shortcut.
+
 ## What it does
 
 1. Holds your Nostr key (nsec) in the OS keychain.
