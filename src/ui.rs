@@ -111,9 +111,20 @@ pub fn home(app: &App) -> Element<'_, Message> {
         list = list.push(bounty_card(app, bounty));
     }
 
+    // Shown on every visit, not just once: a custodial account the user never
+    // wrote down is one lost keychain away from a stranded balance.
+    let account_line = match &app.config.wallet_username {
+        Some(username) => text(format!(
+            "Coinos account \"{username}\" — password saved in your keychain under \"coinos-login\". Copy both somewhere safe."
+        ))
+        .size(12),
+        None => text("").size(12),
+    };
+
     column![
         header(app, "Bounties"),
         text(wallet_line),
+        account_line,
         row![
             button("Refresh").on_press(Message::RefreshBounties),
             button("Check balance").on_press(Message::RefreshBalance),

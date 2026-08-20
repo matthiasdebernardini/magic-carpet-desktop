@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use nostr_sdk::prelude::*;
 
 use crate::api::{Api, Bounty};
-use crate::ledger::{Ledger, PayState, Record, check_limits};
+use crate::ledger::{Ledger, PayState, Record};
 use crate::pay::{LightningPayer, NwcPayer, PayError};
 use crate::secrets::Secret;
 use crate::zap;
@@ -65,9 +65,12 @@ pub async fn pay_claim(
     //    spent state means the sats may already be gone.
     // The guard is scoped to this block on purpose: a MutexGuard alive across
     // an await would make this future !Send and iced could not run it.
-    let recorded = {
-        let l = ledger.lock().unwrap();
-        l.get(&claim_address).map(|r| r.state)
+    let Ok(recorded) = ledger
+        .lock()
+        .map(|l| l.get(&claim_address).map(|r| r.state))
+    else {
+        // A poisoned log cannot prove this claim is unpaid, so it is not paid.
+        return done(PayState::Failed, "the payment log is unreadable".into());
     };
     if let Some(state) = recorded
         && state.spent()
@@ -154,18 +157,30 @@ pub async fn pay_claim(
         );
     }
 
-    // 5. Spending limits, enforced against this app's own ledger.
-    let verdict = {
-        let l = ledger.lock().unwrap();
-        check_limits(
-            &l,
-            amount_sats,
+    // 5. Check the limits and take the budget in one step, BEFORE the network
+    //    round trips below. Checking here and reserving after the invoice was
+    //    minted would let every claim dispatched in the same batch pass a cap
+    //    that fits one of them. Everything from here on must release the
+    //    reservation on the way out.
+    let reservation = {
+        let Ok(mut l) = ledger.lock() else {
+            return done(PayState::Failed, "the payment log is unreadable".into());
+        };
+        l.reserve(
+            new_record(
+                &bounty,
+                &claim_event_id,
+                &claim_address,
+                &claimant_hex,
+                amount_sats,
+            ),
             ctx.per_payment_limit_sats,
             ctx.daily_limit_sats,
             now(),
         )
     };
-    if let Some(reason) = verdict.reason() {
+    if let Err(verdict) = reservation {
+        let reason = verdict.reason().unwrap_or_default();
         return record_and_return(
             &ledger,
             &bounty,
@@ -179,18 +194,28 @@ pub async fn pay_claim(
         );
     }
 
+    // Nothing has been sent yet, so any exit from here to the wallet call hands
+    // the budget back.
+    let release = |state: PayState, reason: String| -> Attempt {
+        if let Ok(mut l) = ledger.lock() {
+            let _ = l.set_state(&claim_address, state, now(), |r| {
+                r.reason = Some(reason.clone());
+                r.claimant_rank = Some(rank);
+            });
+        }
+        Attempt {
+            bounty_id: bounty.id.clone(),
+            claim_address: claim_address.clone(),
+            state,
+            detail: reason,
+        }
+    };
+
     // 6. Where the sats go.
     let Some(lud16) = crate::relay::fetch_lud16(&ctx.client, &claimant_pk).await else {
-        return record_and_return(
-            &ledger,
-            &bounty,
-            &claim_event_id,
-            &claim_address,
-            &claimant_hex,
-            amount_sats,
+        return release(
             PayState::Failed,
-            "the claimant's profile has no lightning address",
-            Some(rank),
+            "the claimant's profile has no lightning address".into(),
         );
     };
 
@@ -203,88 +228,47 @@ pub async fn pay_claim(
         &ctx.zap_relays,
     ) {
         Ok(event) => event,
-        Err(e) => {
-            return record_and_return(
-                &ledger,
-                &bounty,
-                &claim_event_id,
-                &claim_address,
-                &claimant_hex,
-                amount_sats,
-                PayState::Failed,
-                &e.to_string(),
-                Some(rank),
-            );
-        }
+        Err(e) => return release(PayState::Failed, e.to_string()),
     };
 
-    let http = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(20))
-        .build()
-        .unwrap_or_default();
+    // 7. Mint the invoice. fetch_zap_invoice checks its amount against
+    //    amount_sats before returning, so what comes back is what was
+    //    authorized at step 5.
+    let http = zap::http_client();
     let bolt11 = match zap::fetch_zap_invoice(&http, &lud16, amount_sats, &zap_request).await {
         Ok(invoice) => invoice,
-        Err(e) => {
-            return record_and_return(
-                &ledger,
-                &bounty,
-                &claim_event_id,
-                &claim_address,
-                &claimant_hex,
-                amount_sats,
-                PayState::Failed,
-                &e.to_string(),
-                Some(rank),
-            );
-        }
+        Err(e) => return release(PayState::Failed, e.to_string()),
     };
 
     // Best effort. This endpoint is a server prerequisite that has not shipped;
     // a 404 is expected and must not stop the payment.
+    // ponytail: any error is ignored, not just 404.
     ctx.api
         .payment_intent(&bounty.id, &claim_event_id, amount_sats)
         .await;
 
-    // 7. Persist the invoice BEFORE handing it to the wallet. After this write
+    // 8. Record the invoice BEFORE handing it to the wallet. After this write
     //    a thrown error can no longer be read as "nothing happened".
-    {
-        let mut l = ledger.lock().unwrap();
-        let mut record = new_record(
-            &bounty,
-            &claim_event_id,
-            &claim_address,
-            &claimant_hex,
-            amount_sats,
-        );
-        record.state = PayState::Paying;
-        record.bolt11 = Some(bolt11.clone());
-        record.claimant_rank = Some(rank);
-        let _ = l.upsert(record);
+    if let Ok(mut l) = ledger.lock() {
+        let _ = l.set_state(&claim_address, PayState::Paying, now(), |r| {
+            r.bolt11 = Some(bolt11.clone());
+            r.claimant_rank = Some(rank);
+        });
     }
 
     let payer = match NwcPayer::connect(&ctx.nwc_uri) {
         Ok(p) => p,
-        Err(e) => {
-            let _ =
-                ledger
-                    .lock()
-                    .unwrap()
-                    .set_state(&claim_address, PayState::Failed, now(), |r| {
-                        r.reason = Some(e.to_string())
-                    });
-            return done(PayState::Failed, e.to_string());
-        }
+        Err(e) => return release(PayState::Failed, e.to_string()),
     };
 
     match payer.pay_bolt11(&bolt11).await {
         Ok(preimage) => {
-            let _ = ledger
-                .lock()
-                .unwrap()
-                .set_state(&claim_address, PayState::Paid, now(), |r| {
+            if let Ok(mut l) = ledger.lock() {
+                let _ = l.set_state(&claim_address, PayState::Paid, now(), |r| {
                     r.preimage = Some(preimage.0.clone());
                     r.reason = None;
                 });
+            }
             ctx.api
                 .payment_result(&bounty.id, &claim_event_id, "paid", Some(&preimage.0), None)
                 .await;
@@ -294,14 +278,13 @@ pub async fn pay_claim(
             )
         }
         Err(PayError::Refused(reason)) => {
-            // The wallet said no. Nothing left the account.
-            let _ =
-                ledger
-                    .lock()
-                    .unwrap()
-                    .set_state(&claim_address, PayState::Failed, now(), |r| {
-                        r.reason = Some(reason.clone())
-                    });
+            // The wallet answered with a NIP-47 error, so nothing left the
+            // account and the reservation goes back.
+            if let Ok(mut l) = ledger.lock() {
+                let _ = l.set_state(&claim_address, PayState::Failed, now(), |r| {
+                    r.reason = Some(reason.clone())
+                });
+            }
             ctx.api
                 .payment_result(&bounty.id, &claim_event_id, "failed", None, Some(&reason))
                 .await;
@@ -311,13 +294,11 @@ pub async fn pay_claim(
             // No answer. The send may have landed. Staying in `paying` keeps the
             // sats accounted for and stops a retry from double-paying.
             let reason = format!("{e} — cannot tell whether the sats left; left as paying");
-            let _ =
-                ledger
-                    .lock()
-                    .unwrap()
-                    .set_state(&claim_address, PayState::Paying, now(), |r| {
-                        r.reason = Some(reason.clone())
-                    });
+            if let Ok(mut l) = ledger.lock() {
+                let _ = l.set_state(&claim_address, PayState::Paying, now(), |r| {
+                    r.reason = Some(reason.clone())
+                });
+            }
             ctx.api
                 .payment_result(&bounty.id, &claim_event_id, "paying", None, Some(&reason))
                 .await;
@@ -372,7 +353,9 @@ fn record_and_return(
     record.state = state;
     record.reason = Some(reason.to_string());
     record.claimant_rank = rank;
-    let _ = ledger.lock().unwrap().upsert(record);
+    if let Ok(mut l) = ledger.lock() {
+        let _ = l.upsert(record);
+    }
     Attempt {
         bounty_id: bounty.id.to_string(),
         claim_address: claim_address.to_string(),

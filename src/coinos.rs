@@ -32,6 +32,7 @@ pub enum CoinosError {
 }
 
 pub struct NewWallet {
+    pub username: String,
     /// Bearer secret. Straight into the keychain, never onto disk or a log.
     pub nwc_uri: Secret,
     pub lightning_address: String,
@@ -117,6 +118,7 @@ pub async fn create_wallet(username: &str, password: &Secret) -> Result<NewWalle
     let lightning_address = lud16_from_nwc(&uri).unwrap_or_else(|| format!("{username}@coinos.io"));
 
     Ok(NewWallet {
+        username: username.to_string(),
         nwc_uri: Secret::new(uri),
         lightning_address,
     })

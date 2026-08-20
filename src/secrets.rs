@@ -11,6 +11,7 @@ use keyring::Entry;
 const SERVICE: &str = "magic-carpet-desktop";
 const NSEC_KEY: &str = "nostr-nsec";
 const NWC_KEY: &str = "nwc-uri";
+const WALLET_LOGIN_KEY: &str = "coinos-login";
 
 #[derive(thiserror::Error, Debug)]
 pub enum SecretError {
@@ -91,6 +92,16 @@ pub fn store_nwc_uri(uri: &Secret) -> Result<(), SecretError> {
 
 pub fn load_nwc_uri() -> Result<Option<Secret>, SecretError> {
     load(NWC_KEY)
+}
+
+/// The password for a wallet this app created. Without it the account is
+/// unreachable from anywhere else the moment the NWC entry is lost, which
+/// would strand whatever balance is on it.
+pub fn store_wallet_login(username: &str, password: &Secret) -> Result<(), SecretError> {
+    store(
+        WALLET_LOGIN_KEY,
+        &Secret::new(format!("{username}:{}", password.expose())),
+    )
 }
 
 #[cfg(test)]

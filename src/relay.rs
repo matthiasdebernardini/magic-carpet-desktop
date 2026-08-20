@@ -186,7 +186,7 @@ pub fn rank_from_score_event(
 
 /// The claimant's lightning address, read from their kind-0.
 pub async fn fetch_lud16(client: &Client, pubkey: &PublicKey) -> Option<String> {
-    let metadata = fetch_metadata(client, pubkey).await?;
+    let metadata = fetch_metadata(client, pubkey).await.ok()??;
     metadata
         .get("lud16")
         .and_then(|v| v.as_str())
@@ -194,15 +194,23 @@ pub async fn fetch_lud16(client: &Client, pubkey: &PublicKey) -> Option<String> 
         .map(str::to_string)
 }
 
-async fn fetch_metadata(client: &Client, pubkey: &PublicKey) -> Option<serde_json::Value> {
+/// `Ok(None)` means the relays answered and this pubkey has no kind-0.
+/// `Err` means we never got an answer — which is NOT the same thing, and the
+/// caller must not treat it as "no profile".
+async fn fetch_metadata(
+    client: &Client,
+    pubkey: &PublicKey,
+) -> Result<Option<serde_json::Value>, RelayError> {
     let filter = Filter::new().kind(Kind::Metadata).author(*pubkey).limit(1);
     let events = client
         .fetch_events(filter)
         .timeout(Duration::from_secs(15))
         .await
-        .ok()?;
-    let newest = events.into_iter().max_by_key(|e| e.created_at)?;
-    serde_json::from_str(&newest.content).ok()
+        .map_err(|e| RelayError::Profile(e.to_string()))?;
+    let Some(newest) = events.into_iter().max_by_key(|e| e.created_at) else {
+        return Ok(None);
+    };
+    Ok(serde_json::from_str(&newest.content).ok())
 }
 
 /// Write `lud16` into the user's kind-0 without touching anything else.
@@ -220,10 +228,25 @@ pub async fn publish_lud16(
     lud16: &str,
     relays: &[String],
 ) -> Result<(), RelayError> {
-    let existing = fetch_metadata(client, &keys.public_key()).await;
+    // A timed-out fetch used to look exactly like "this user has no profile",
+    // and the merge then published a kind-0 holding nothing but lud16 — wiping
+    // the name, picture, and about on every relay that accepted it. Only a
+    // confirmed-empty answer may start from a blank profile.
+    let existing = fetch_metadata(client, &keys.public_key())
+        .await
+        .map_err(|e| {
+            RelayError::Profile(format!(
+                "could not read your current profile ({e}), so it was left alone"
+            ))
+        })?;
     let mut profile = match existing {
         Some(serde_json::Value::Object(map)) => map,
-        _ => serde_json::Map::new(),
+        Some(_) => {
+            return Err(RelayError::Profile(
+                "your current profile is not a JSON object, so it was left alone".into(),
+            ));
+        }
+        None => serde_json::Map::new(),
     };
     profile.insert(
         "lud16".to_string(),

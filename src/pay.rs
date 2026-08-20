@@ -75,13 +75,46 @@ impl NwcPayer {
     }
 }
 
+/// Did the wallet answer "no", or did it not answer at all?
+///
+/// The distinction decides whether the sats are still in the account. A NIP-47
+/// error response is the wallet telling us it did not pay, so the reservation
+/// can be released. Anything else — no reply, a transport failure, a message we
+/// could not decrypt — leaves open the possibility that the send happened, and
+/// releasing the budget there is how a retry pays the same claim twice.
+///
+/// nwc collapses NIP-47 error responses into `ErrorKind::Protocol` with the
+/// code rendered into the message, so the code names are the only signal on
+/// offer. Anything unrecognised stays ambiguous on purpose.
+fn classify(error: &nwc::error::Error) -> PayError {
+    const REFUSALS: [&str; 10] = [
+        "RateLimited",
+        "NotImplemented",
+        "InsufficientBalance",
+        "PaymentFailed",
+        "NotFound",
+        "QuotaExceeded",
+        "Restricted",
+        "Unauthorized",
+        "Internal",
+        "Other",
+    ];
+    let message = error.to_string();
+    if error.kind() == nwc::error::ErrorKind::Protocol
+        && REFUSALS.iter().any(|code| message.contains(code))
+    {
+        return PayError::Refused(message);
+    }
+    PayError::Unreachable(message)
+}
+
 impl LightningPayer for NwcPayer {
     async fn pay_bolt11(&self, invoice: &str) -> Result<Preimage, PayError> {
         let response = self
             .client
             .pay_invoice(PayInvoiceRequest::new(invoice))
             .await
-            .map_err(|e| PayError::Unreachable(e.to_string()))?;
+            .map_err(|e| classify(&e))?;
         if response.preimage.is_empty() {
             return Err(PayError::Refused(
                 "wallet returned an empty preimage".into(),

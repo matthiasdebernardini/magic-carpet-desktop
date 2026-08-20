@@ -14,6 +14,18 @@ use crate::secrets::{self, Secret};
 use crate::watcher::{Attempt, PayContext};
 use crate::{coinos, relay, ui};
 
+/// How long a failed attempt rests before it is tried again. Every retry is a
+/// fresh LNURL round trip and finishing one triggers another refresh, so with
+/// no delay the app would hammer the claimant's server in a tight loop.
+const RETRY_COOLDOWN_SECONDS: i64 = 15 * 60;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Retry {
+    Now,
+    NotYet,
+    Never,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OnboardStep {
     Key,
@@ -51,7 +63,7 @@ pub enum Message {
     SaveNsec,
     SaveNwc,
     CreateCoinosWallet,
-    WalletCreated(Result<(Secret, String), String>),
+    WalletCreated(Result<(Secret, String, String), String>),
     WriteLud16,
     Lud16Written(Result<(), String>),
 
@@ -210,12 +222,22 @@ impl App {
             return Task::none();
         }
         let rank_author = PublicKey::from_hex(&self.config.rank_author).ok();
+        let own_pubkey = keys.public_key().to_hex();
+        let now = crate::watcher::now();
+        let mut refused_bounties: Vec<String> = Vec::new();
 
         // Decide first, mutate second. Marking a claim in flight while still
         // iterating the bounty list would borrow `self` two ways at once.
         let mut due: Vec<(Bounty, String, String, String, u64)> = Vec::new();
         for bounty in &self.bounties {
             if !self.config.auto_pay_on(&bounty.id) || !bounty.is_open() {
+                continue;
+            }
+            // The issuer field arrives from the server. Paying out on a bounty
+            // that is not ours would be spending our sats on someone else's
+            // obligation, so it is checked here rather than trusted.
+            if !bounty.issuer_pubkey.eq_ignore_ascii_case(&own_pubkey) {
+                refused_bounties.push(bounty.id.clone());
                 continue;
             }
             for claim in self.claims.get(&bounty.id).into_iter().flatten() {
@@ -230,12 +252,26 @@ impl App {
                 }
                 // A poisoned ledger mutex means we cannot prove this claim is
                 // unpaid, so we do not pay it.
-                let already_spent = self
+                let verdict = self
                     .ledger
                     .lock()
-                    .map(|l| l.get(&address).map(|r| r.state.spent()).unwrap_or(false))
-                    .unwrap_or(true);
-                if already_spent {
+                    .map(|l| l.get(&address).map(|r| (r.state, r.updated_at)))
+                    .map(|found| match found {
+                        // Spent: the sats may already be gone.
+                        Some((state, _)) if state.spent() => Retry::Never,
+                        // A guardrail said no. Nothing about re-asking every
+                        // refresh changes the answer.
+                        Some((PayState::Blocked, _)) => Retry::Never,
+                        // A real failure can be transient, but each attempt is
+                        // a full LNURL round trip and PayFinished triggers
+                        // another refresh, so without a cooldown this spins.
+                        Some((PayState::Failed, at)) if now - at < RETRY_COOLDOWN_SECONDS => {
+                            Retry::NotYet
+                        }
+                        _ => Retry::Now,
+                    })
+                    .unwrap_or(Retry::Never);
+                if verdict != Retry::Now {
                     continue;
                 }
                 due.push((
@@ -246,6 +282,10 @@ impl App {
                     claim.payment_amount_sats.unwrap_or(bounty.amount_sats),
                 ));
             }
+        }
+
+        if let Some(id) = refused_bounties.first() {
+            self.status = format!("Bounty {id} is not issued by this npub, so it is not paid.");
         }
 
         let mut tasks = Vec::new();
@@ -318,26 +358,37 @@ impl App {
                 self.status = "Opening a Coinos wallet…".into();
                 let username = coinos::suggest_username();
                 let password = coinos::generate_password();
+                // Keep the login before the network call: a signup that
+                // succeeds and then fails to report back would otherwise leave
+                // an account nobody can reach.
+                if let Err(e) = secrets::store_wallet_login(&username, &password) {
+                    self.status = format!("Could not save to the keychain: {e}");
+                    return Task::none();
+                }
                 return Task::perform(
                     async move {
                         coinos::create_wallet(&username, &password)
                             .await
-                            .map(|w| (w.nwc_uri, w.lightning_address))
+                            .map(|w| (w.nwc_uri, w.username, w.lightning_address))
                             .map_err(|e| e.to_string())
                     },
                     Message::WalletCreated,
                 );
             }
-            Message::WalletCreated(Ok((uri, address))) => {
+            Message::WalletCreated(Ok((uri, username, address))) => {
                 if let Err(e) = secrets::store_nwc_uri(&uri) {
                     self.status = format!("Could not save to the keychain: {e}");
                 } else {
                     self.nwc_uri = Some(uri);
                     self.config.lightning_address = Some(address.clone());
+                    self.config.wallet_username = Some(username.clone());
                     let _ = self.config.save();
                     self.screen = Screen::Home;
-                    self.status =
-                        format!("Wallet ready at {address}. Fund it, then put it in your profile.");
+                    self.status = format!(
+                        "Wallet ready at {address}. Your Coinos username is {username}; \
+                         the password is in your keychain under \"coinos-login\". \
+                         Save both somewhere else before you fund it."
+                    );
                     return Task::batch([self.refresh_bounties(), self.balance_task()]);
                 }
             }
@@ -371,6 +422,11 @@ impl App {
             Message::Relay(RelayEvent::Connected(client)) => {
                 self.client = Some(client);
                 self.status = "Watching the relay.".into();
+                // Bounty state usually lands before the socket is up, and
+                // dispatch_payments does nothing without a client. Without this
+                // a claim made while the app was closed sits until someone
+                // presses Refresh.
+                return self.dispatch_payments();
             }
             Message::Relay(RelayEvent::Down(reason)) => {
                 self.client = None;
@@ -722,7 +778,11 @@ mod tests {
         for message in [
             Message::NsecInput(Secret::new(nsec)),
             Message::NwcInput(Secret::new(uri)),
-            Message::WalletCreated(Ok((Secret::new(uri), "a@coinos.io".into()))),
+            Message::WalletCreated(Ok((
+                Secret::new(uri),
+                "carpetab12cd".into(),
+                "a@coinos.io".into(),
+            ))),
         ] {
             let printed = format!("{message:?}");
             assert!(!printed.contains("nsec1"), "leaked an nsec: {printed}");

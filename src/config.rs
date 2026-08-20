@@ -44,6 +44,9 @@ pub struct Config {
     pub npub: Option<String>,
     /// Lightning address of the connected wallet, for display and kind-0.
     pub lightning_address: Option<String>,
+    /// Account name for a wallet this app created. The matching password is in
+    /// the keychain; this half is here so the UI can show it after onboarding.
+    pub wallet_username: Option<String>,
 }
 
 impl Default for Config {
@@ -60,6 +63,7 @@ impl Default for Config {
             auto_pay_bounties: BTreeSet::new(),
             npub: None,
             lightning_address: None,
+            wallet_username: None,
         }
     }
 }
