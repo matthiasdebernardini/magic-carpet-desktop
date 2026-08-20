@@ -31,6 +31,22 @@ pub enum CoinosError {
     NoWallet,
 }
 
+impl CoinosError {
+    /// True only when coinos answered and said no.
+    ///
+    /// The caller saves the account password before registering, because a
+    /// signup that succeeds and then fails to report back would otherwise
+    /// strand an account nobody can reach. That trade only holds while the
+    /// outcome is unknown — once the server has refused outright, the saved
+    /// login describes nothing and should go.
+    ///
+    /// `NoWallet` is NOT a definite failure: registration succeeded and the
+    /// account exists, we just could not read its wallet connection back.
+    pub fn account_definitely_not_created(&self) -> bool {
+        matches!(self, CoinosError::Refused(_))
+    }
+}
+
 pub struct NewWallet {
     pub username: String,
     /// Bearer secret. Straight into the keychain, never onto disk or a log.
@@ -176,6 +192,25 @@ mod tests {
             Some("carpetab12cd@coinos.io".to_string())
         );
         assert_eq!(lud16_from_nwc("nostr+walletconnect://abc"), None);
+    }
+
+    #[test]
+    fn only_an_outright_refusal_means_there_is_no_account() {
+        // The saved login is only safe to delete when we know no account was
+        // created. Getting this wrong in either direction either strands an
+        // account or throws away the password to a real one.
+        assert!(
+            CoinosError::Refused("username taken".into()).account_definitely_not_created(),
+            "coinos answered and said no, so nothing was created"
+        );
+        assert!(
+            !CoinosError::Http("connection reset".into()).account_definitely_not_created(),
+            "a dropped connection may still have created the account"
+        );
+        assert!(
+            !CoinosError::NoWallet.account_definitely_not_created(),
+            "registration succeeded; only the wallet lookup failed"
+        );
     }
 
     #[test]

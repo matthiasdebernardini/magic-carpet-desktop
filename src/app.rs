@@ -71,6 +71,7 @@ pub enum Message {
     RefreshBounties,
     BountiesLoaded(Result<Vec<Bounty>, String>),
     BountyLoaded(String, Result<Vec<Claim>, String>),
+    CopyNpub,
     RefreshBalance,
     BalanceLoaded(Option<u64>),
 
@@ -120,7 +121,7 @@ pub struct App {
 
 impl App {
     pub fn new() -> (Self, Task<Message>) {
-        let config = Config::load();
+        let mut config = Config::load();
         let ledger = Ledger::load(&crate::config::data_dir());
 
         let keychain = secrets::store_available();
@@ -140,6 +141,17 @@ impl App {
             Ok(()) => String::new(),
             Err(e) => format!("The OS keychain is not available: {e}"),
         };
+
+        // The key in the keychain is the source of truth for who we are. Derive
+        // the npub from it rather than trusting whatever the config last wrote,
+        // so the identity on screen always matches the key doing the signing.
+        if let Some(keys) = &keys
+            && let Ok(npub) = keys.public_key().to_bech32()
+            && config.npub.as_deref() != Some(npub.as_str())
+        {
+            config.npub = Some(npub);
+            let _ = config.save();
+        }
 
         let app = Self {
             screen,
@@ -162,7 +174,10 @@ impl App {
         };
 
         let task = if app.screen == Screen::Home {
-            app.refresh_bounties()
+            // The balance needs its own round trip through the wallet, so
+            // without this the home screen reads "balance unknown" until the
+            // user thinks to press a button.
+            Task::batch([app.refresh_bounties(), app.balance_task()])
         } else {
             Task::none()
         };
@@ -367,10 +382,20 @@ impl App {
                 }
                 return Task::perform(
                     async move {
-                        coinos::create_wallet(&username, &password)
-                            .await
-                            .map(|w| (w.nwc_uri, w.username, w.lightning_address))
-                            .map_err(|e| e.to_string())
+                        match coinos::create_wallet(&username, &password).await {
+                            Ok(w) => Ok((w.nwc_uri, w.username, w.lightning_address)),
+                            Err(e) => {
+                                // Only a definite refusal proves no account was
+                                // created. A transport error leaves it unknown,
+                                // and that unknown case is exactly why the login
+                                // is written before the call — so it stays.
+                                // ponytail: no retry or reconciliation pass.
+                                if e.account_definitely_not_created() {
+                                    let _ = secrets::forget_wallet_login();
+                                }
+                                Err(e.to_string())
+                            }
+                        }
                     },
                     Message::WalletCreated,
                 );
@@ -528,6 +553,13 @@ impl App {
                 self.status = format!("Could not load bounty {id}: {e}")
             }
 
+            Message::CopyNpub => {
+                let Some(npub) = self.config.npub.clone() else {
+                    return Task::none();
+                };
+                self.status = "npub copied.".into();
+                return iced::clipboard::write(npub);
+            }
             Message::RefreshBalance => return self.balance_task(),
             Message::BalanceLoaded(sats) => self.balance_sats = sats,
 

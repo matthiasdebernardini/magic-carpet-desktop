@@ -104,6 +104,15 @@ pub fn store_wallet_login(username: &str, password: &Secret) -> Result<(), Secre
     )
 }
 
+/// Drop a saved wallet login. Used when the signup it was saved for is known
+/// to have failed, so the entry describes an account that does not exist.
+pub fn forget_wallet_login() -> Result<(), SecretError> {
+    match entry(WALLET_LOGIN_KEY)?.delete_credential() {
+        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+        Err(e) => Err(SecretError::Keyring(e.to_string())),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

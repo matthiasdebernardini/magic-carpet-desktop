@@ -78,6 +78,22 @@ pub fn home(app: &App) -> Element<'_, Message> {
         (None, None) => "no wallet connected".to_string(),
     };
 
+    // Onboarding tells a new identity to send its npub to a voucher, and the
+    // status line that showed it is overwritten the moment the relay connects.
+    // It belongs on screen permanently, with a way to get it onto the
+    // clipboard — reading 63 bech32 characters off a label is not a plan.
+    let identity_row = row![
+        text(match &app.config.npub {
+            Some(npub) => format!("You are {npub}"),
+            None => "No identity loaded".to_string(),
+        })
+        .size(12)
+        .width(Fill),
+        button(text("Copy npub").size(12)).on_press(Message::CopyNpub),
+    ]
+    .spacing(8)
+    .align_y(iced::Alignment::Center);
+
     let controls = column![
         checkbox(app.config.auto_pay_enabled)
             .label("Auto-pay is armed")
@@ -123,6 +139,7 @@ pub fn home(app: &App) -> Element<'_, Message> {
 
     column![
         header(app, "Bounties"),
+        identity_row,
         text(wallet_line),
         account_line,
         row![
