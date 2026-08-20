@@ -28,12 +28,3 @@ rand = "0.9"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["rt", "macros"] }
-
-# crates.io breakage, not a preference: every arrayref release from 0.3.5 up is
-# yanked except 0.3.10, and 0.3.10 declares a dependency on "proc-macro1", which
-# does not exist. tiny-skia (iced's software renderer) needs arrayref ^0.3.6, so
-# the whole tree is unresolvable without this. The pinned rev is upstream's
-# master, which is a clean 0.3.9.
-# ponytail: drop this block the day arrayref publishes a working release.
-[patch.crates-io]
-arrayref = { git = "https://github.com/droundy/arrayref", rev = "f8d0299d863922db6c409d08098941e833b70d69" }
