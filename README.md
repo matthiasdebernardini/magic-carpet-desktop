@@ -14,13 +14,14 @@ Get the DMG from the
 [latest release](https://github.com/matthiasdebernardini/magic-carpet-desktop/releases/latest).
 It runs on both Apple silicon and Intel Macs, macOS 12 or newer.
 
-1. Download `magic-carpet-<version>-macos-universal.dmg`.
+1. Download `magic-carpet-v<version>-macos-universal.dmg`.
 2. Open the DMG and drag **Magic Carpet** onto **Applications**.
 3. Open Magic Carpet from Applications.
 
-If the release is not signed yet, macOS blocks the first launch. Open System
-Settings → Privacy & Security, scroll to the message about Magic Carpet, and
-press **Open Anyway**. macOS 15 removed the old right-click → Open shortcut.
+macOS blocks the first launch of an unsigned download. Open System Settings →
+Privacy & Security, scroll to the blocked-app message, press **Open Anyway**,
+authenticate, then press **Open** in the dialog that follows. The **Open
+Anyway** entry appears only after macOS has blocked a launch attempt.
 
 ## What it does
 

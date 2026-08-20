@@ -13,7 +13,9 @@ BIN=${1:-target/release/magic-carpet-desktop}
 OUT_DIR=${2:-dist}
 
 APP_NAME="Magic Carpet"
-BUNDLE_ID="world.brainstorm.magic-carpet-desktop"
+# Must match the directories::ProjectDirs triple in src/config.rs, or the app
+# and the config directory disagree about who owns the data.
+BUNDLE_ID="world.MagicCarpet.magic-carpet-desktop"
 EXECUTABLE=$(basename "$BIN")
 
 if [ ! -f "$BIN" ]; then

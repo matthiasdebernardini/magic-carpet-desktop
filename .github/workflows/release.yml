@@ -92,21 +92,33 @@ jobs:
           fi
           echo "SIGN_IDENTITY=$IDENTITY" >> "$GITHUB_ENV"
 
+      # --deep signing is deprecated and signs nested code with the wrong
+      # options. The bundle holds one executable, so one call covers it.
       - name: Sign the app
         if: steps.signing.outputs.enabled == 'true'
         run: |
-          codesign --force --deep --options runtime --timestamp \
+          codesign --force --options runtime --timestamp \
             -s "$SIGN_IDENTITY" "dist/Magic Carpet.app"
-          codesign --verify --strict --verbose=2 "dist/Magic Carpet.app"
+          codesign --verify --deep --strict --verbose=2 "dist/Magic Carpet.app"
 
       - name: Ad-hoc sign the app
         if: steps.signing.outputs.enabled != 'true'
-        run: codesign --force --deep -s - "dist/Magic Carpet.app"
+        run: codesign --force -s - "dist/Magic Carpet.app"
+
+      # The app carries its own ticket, so it still opens if a user copies it
+      # out of the DMG and the DMG is thrown away.
+      - name: Notarize and staple the app
+        if: steps.signing.outputs.enabled == 'true'
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+        run: bash scripts/notarize.sh "dist/Magic Carpet.app"
 
       - name: Build the DMG
         run: |
           mkdir -p dist/dmg
-          cp -R "dist/Magic Carpet.app" dist/dmg/
+          ditto "dist/Magic Carpet.app" "dist/dmg/Magic Carpet.app"
           ln -s /Applications dist/dmg/Applications
           hdiutil create -volname "Magic Carpet" -srcfolder dist/dmg \
             -fs HFS+ -format UDZO -ov "$DMG"
@@ -119,19 +131,39 @@ jobs:
           ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
         run: |
           codesign --force --timestamp -s "$SIGN_IDENTITY" "$DMG"
-          printf '%s' "$ASC_KEY_P8" > "$RUNNER_TEMP/asc.p8"
-          xcrun notarytool submit "$DMG" --wait \
-            --key "$RUNNER_TEMP/asc.p8" \
-            --key-id "$ASC_KEY_ID" \
-            --issuer "$ASC_ISSUER_ID"
-          rm -f "$RUNNER_TEMP/asc.p8"
-          xcrun stapler staple "$DMG"
-          xcrun stapler validate "$DMG"
+          bash scripts/notarize.sh "$DMG"
+
+      # Open the artifact a user downloads and check what is really inside it.
+      - name: Verify the DMG
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/mc
+          hdiutil attach "$DMG" -nobrowse -mountpoint /tmp/mc
+          trap 'hdiutil detach /tmp/mc || true' EXIT
+          APP="/tmp/mc/Magic Carpet.app"
+          ARCHS=$(lipo -info "$APP/Contents/MacOS/magic-carpet-desktop")
+          echo "$ARCHS"
+          case "$ARCHS" in
+            *arm64*) ;;
+            *) echo "The DMG binary has no arm64 slice." >&2; exit 1 ;;
+          esac
+          case "$ARCHS" in
+            *x86_64*) ;;
+            *) echo "The DMG binary has no x86_64 slice." >&2; exit 1 ;;
+          esac
+          codesign --verify --deep --strict --verbose=2 "$APP"
 
       - uses: actions/upload-artifact@v4
         with:
           name: magic-carpet-macos-universal
           path: dist/*.dmg
+          if-no-files-found: error
+
+      - name: Remove the temporary keychain
+        if: always()
+        run: |
+          security delete-keychain "$RUNNER_TEMP/build.keychain-db" || true
+          rm -f "$RUNNER_TEMP/cert.p12"
 
   binaries:
     name: ${{ matrix.target }}
@@ -187,6 +219,7 @@ jobs:
         with:
           name: magic-carpet-desktop-${{ matrix.target }}
           path: dist/*
+          if-no-files-found: error
 
   release:
     needs: [macos, binaries]
