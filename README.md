@@ -51,6 +51,11 @@ shows you the npub to send to a voucher.
 app open a hosted [Coinos](https://coinos.io) wallet. Coinos holds the funds, so
 keep the balance small. Migrating to Alby Hub later is one paste.
 
+If the app opens the wallet for you, it also stores the account's username and
+password in your keychain under `coinos-login` and shows the username on the
+home screen. Copy both somewhere else before you fund it — lose the keychain
+entry and the balance is unreachable.
+
 Then, on the home screen:
 
 1. Set the **rank author** — the hex pubkey whose kind-30382 score events decide
@@ -72,14 +77,27 @@ Then, on the home screen:
   arrives later, or never — a missing receipt never marks a payment failed.
 - **Trust is verified here, not asserted there.** Rank comes from a signed
   kind-30382 event. This app fetches it from the relay and checks the signature
-  itself, so the server cannot talk it into paying somebody.
+  itself, so the server cannot talk it into paying somebody. The newest score
+  wins, so a demotion sticks, and a score older than 30 days does not count.
 - **Three gates, all local.** A claim is paid only when its rank clears the
   bounty's minimum, the amount is inside both sat limits, and auto-pay is armed
   globally *and* for that bounty. Refused claims appear in the list with their
   rank and the reason. Nothing is dropped silently.
+- **The invoice has to be for the amount that was authorized.** The claimant
+  runs the server that mints it, so the BOLT11 is decoded and rejected unless it
+  matches to the millisat. An invoice with no amount is rejected too.
+- **The budget is taken before the invoice is fetched.** Minting takes seconds
+  of network round trips, and claims are paid in parallel. Checking the cap and
+  reserving against it happen under one lock, so concurrent claims cannot each
+  see an empty ledger and collectively blow through the daily limit.
+- **LNURL calls only reach the public internet.** The lightning address and the
+  callback URL both come from the claimant, so both must be https, resolve to a
+  public address, and are never followed through a redirect.
 - **The invoice is written down before it is paid.** If the wallet stops
   answering mid-send, the record stays in `paying`, never `failed`, so a retry
-  cannot double-pay.
+  cannot double-pay. A wallet that answers with a NIP-47 error is a different
+  case: nothing was sent, so the record fails and the budget goes back. The
+  payment log is fsynced and written `0600`.
 
 The app does not sign you in to the Magic Carpet server at all. It reads public
 endpoints and writes to Nostr relays, so there is no session to steal.

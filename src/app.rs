@@ -539,6 +539,9 @@ impl App {
             Message::ToggleKillSwitch(on) => {
                 self.config.auto_pay_enabled = on;
                 let _ = self.config.save();
+                if on && let Ok(mut l) = self.ledger.lock() {
+                    let _ = l.clear_blocked();
+                }
                 self.status = if on {
                     "Auto-pay armed.".into()
                 } else {
@@ -561,7 +564,13 @@ impl App {
                     return Task::none();
                 }
                 let _ = self.config.save();
+                // The settings just changed, so every earlier refusal was
+                // decided under rules that no longer apply.
+                if let Ok(mut l) = self.ledger.lock() {
+                    let _ = l.clear_blocked();
+                }
                 self.status = "Settings saved.".into();
+                return self.dispatch_payments();
             }
 
             Message::PayFinished(attempt) => {

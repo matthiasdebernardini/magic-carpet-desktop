@@ -169,6 +169,18 @@ impl Ledger {
         Ok(())
     }
 
+    /// Forget every refused claim.
+    ///
+    /// `Blocked` is final so a refusal does not re-run on every refresh, but
+    /// the thing that caused it — no rank author, a limit set too low — is
+    /// usually a setting the user then fixes. Clearing on that edit is what
+    /// stops "blocked" from meaning "blocked forever". Nothing spent is
+    /// touched.
+    pub fn clear_blocked(&mut self) -> std::io::Result<()> {
+        self.by_address.retain(|_, r| r.state != PayState::Blocked);
+        self.flush()
+    }
+
     pub fn spent_since(&self, since: i64) -> u64 {
         self.by_address
             .values()
