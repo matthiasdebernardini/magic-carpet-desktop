@@ -353,9 +353,10 @@ impl App {
                     return Task::none();
                 };
                 self.status = "Updating your profile…".into();
+                let relays = self.config.effective_zap_relays();
                 return Task::perform(
                     async move {
-                        relay::publish_lud16(&client, &keys, &address)
+                        relay::publish_lud16(&client, &keys, &address, &relays)
                             .await
                             .map_err(|e| e.to_string())
                     },

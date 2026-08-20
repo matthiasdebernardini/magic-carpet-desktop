@@ -183,7 +183,16 @@ async fn fetch_metadata(client: &Client, pubkey: &PublicKey) -> Option<serde_jso
 /// The same nsec may also live in a browser extension, so this app is not the
 /// only writer of this profile. Fetch, merge, re-sign — never build a fresh
 /// kind-0 from nothing, or a name and picture set elsewhere disappear.
-pub async fn publish_lud16(client: &Client, keys: &Keys, lud16: &str) -> Result<(), RelayError> {
+///
+/// `relays` should include the public relays, not only the instance: a profile
+/// that lives on one private relay is a profile a wallet provider cannot read,
+/// and reading it is the whole point of putting lud16 there.
+pub async fn publish_lud16(
+    client: &Client,
+    keys: &Keys,
+    lud16: &str,
+    relays: &[String],
+) -> Result<(), RelayError> {
     let existing = fetch_metadata(client, &keys.public_key()).await;
     let mut profile = match existing {
         Some(serde_json::Value::Object(map)) => map,
@@ -198,6 +207,15 @@ pub async fn publish_lud16(client: &Client, keys: &Keys, lud16: &str) -> Result<
     let event = EventBuilder::new(Kind::Metadata, content)
         .finalize(keys)
         .map_err(|e| RelayError::Profile(e.to_string()))?;
+
+    // A relay the pool has never heard of cannot be a send target, so add and
+    // connect first. A relay that refuses us is not a reason to abandon the
+    // others.
+    for url in relays {
+        if client.add_relay(url.as_str()).await.is_ok() {
+            let _ = client.connect_relay(url.as_str()).await;
+        }
+    }
     client
         .send_event(&event)
         .await
