@@ -10,7 +10,7 @@ repository = "https://github.com/matthiasdebernardini/magic-carpet-desktop"
 iced = { version = "0.14", features = ["tokio"] }
 nostr-sdk = "0.45"
 nwc = "0.45"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "net"] }
 reqwest = { version = "0.12", default-features = false, features = [
     "json",
     "rustls-tls",
@@ -24,7 +24,9 @@ directories = "6"
 thiserror = "2"
 futures = "0.3"
 rand = "0.9"
+lightning-invoice = { version = "0.34", features = ["std"] }
 
 
 [dev-dependencies]
-tokio = { version = "1", features = ["rt", "macros"] }
+bitcoin = { version = "0.32", default-features = false, features = ["secp-recovery", "std"] }
+tokio = { version = "1", features = ["rt", "macros", "net"] }

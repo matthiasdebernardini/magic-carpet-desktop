@@ -15,6 +15,9 @@ pub const CLAIM_KIND: u16 = 39999;
 pub const SCORE_KIND: u16 = 30382;
 /// NIP-57 zap receipt. Decoration on a payment that already settled.
 pub const RECEIPT_KIND: u16 = 9735;
+/// How old a kind-30382 may be and still describe someone's standing today.
+/// ponytail: one fixed window, not per-bounty.
+pub const MAX_SCORE_AGE_SECONDS: u64 = 30 * 24 * 60 * 60;
 
 #[derive(thiserror::Error, Debug)]
 pub enum RelayError {
@@ -108,16 +111,40 @@ pub async fn fetch_rank(
         .kind(Kind::Custom(SCORE_KIND))
         .author(*rank_author)
         .pubkey(*subject)
-        .limit(4);
-    let events = client
+        .limit(8);
+    let events: Vec<Event> = client
         .fetch_events(filter)
         .timeout(Duration::from_secs(15))
         .await
-        .ok()?;
-    events
+        .ok()?
         .into_iter()
-        .filter_map(|event| rank_from_score_event(&event, rank_author, subject))
-        .max()
+        .collect();
+    rank_from_scores(&events, rank_author, subject, Timestamp::now())
+}
+
+/// Pick the newest score, then read its rank.
+///
+/// Taking the highest rank across events is the same as never demoting anyone:
+/// a relay only has to still hold yesterday's score for a revoked claimant to
+/// keep getting paid. kind-30382 is replaceable and the server reads exactly
+/// one newest event (magic-carpet-v2/src/lib/trust-rank.js:59), so newest wins
+/// here too, with the event id as a deterministic tiebreak.
+///
+/// A score nobody has refreshed in a month is not evidence of current standing,
+/// so it does not count either.
+pub fn rank_from_scores(
+    events: &[Event],
+    rank_author: &PublicKey,
+    subject: &PublicKey,
+    now: Timestamp,
+) -> Option<u64> {
+    let floor = now.as_secs().saturating_sub(MAX_SCORE_AGE_SECONDS);
+    events
+        .iter()
+        .filter(|event| event.created_at.as_secs() >= floor)
+        .filter(|event| rank_from_score_event(event, rank_author, subject).is_some())
+        .max_by_key(|event| (event.created_at, event.id.to_hex()))
+        .and_then(|event| rank_from_score_event(event, rank_author, subject))
 }
 
 /// Split out from the network call so the trust rules can be tested.
@@ -228,14 +255,54 @@ mod tests {
     use super::*;
 
     fn score_event(keys: &Keys, subject: &PublicKey, rank: &str) -> Event {
+        score_event_at(keys, subject, rank, Timestamp::now())
+    }
+
+    fn score_event_at(keys: &Keys, subject: &PublicKey, rank: &str, at: Timestamp) -> Event {
         EventBuilder::new(Kind::Custom(SCORE_KIND), "")
             .tags([
                 Tag::parse(vec!["d".to_string(), subject.to_hex()]).unwrap(),
                 Tag::parse(vec!["p".to_string(), subject.to_hex()]).unwrap(),
                 Tag::parse(vec!["rank".to_string(), rank.to_string()]).unwrap(),
             ])
+            .custom_created_at(at)
             .finalize(keys)
             .unwrap()
+    }
+
+    #[test]
+    fn a_demotion_is_not_undone_by_an_older_score() {
+        let author = Keys::generate();
+        let subject = Keys::generate().public_key();
+        let now = Timestamp::now();
+
+        let old_high = score_event_at(&author, &subject, "80", now - 3_600u64);
+        let new_zero = score_event_at(&author, &subject, "0", now);
+
+        // Relay order must not matter, and the higher number must not win.
+        for events in [
+            vec![old_high.clone(), new_zero.clone()],
+            vec![new_zero.clone(), old_high.clone()],
+        ] {
+            assert_eq!(
+                rank_from_scores(&events, &author.public_key(), &subject, now),
+                Some(0),
+                "the newest score decides, so a demotion sticks"
+            );
+        }
+
+        // With only the old score present, it still counts.
+        assert_eq!(
+            rank_from_scores(&[old_high], &author.public_key(), &subject, now),
+            Some(80)
+        );
+
+        // Nothing older than the staleness window describes current standing.
+        let ancient = score_event_at(&author, &subject, "90", now - (MAX_SCORE_AGE_SECONDS + 60));
+        assert_eq!(
+            rank_from_scores(&[ancient], &author.public_key(), &subject, now),
+            None
+        );
     }
 
     #[test]

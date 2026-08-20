@@ -135,6 +135,40 @@ impl Ledger {
         self.flush()
     }
 
+    /// Check the limits and take the budget in one step.
+    ///
+    /// Splitting these lets two claims racing each other both read spent=0 and
+    /// both pass a cap that fits one. Minting the invoice takes tens of seconds
+    /// of network round trips, so the window is wide open in practice. The
+    /// reservation is written as `Paying`, which `spent()` already counts, so
+    /// the next caller sees the budget gone the moment this returns.
+    ///
+    /// Reserving before the invoice exists means a failed mint has to release
+    /// the budget — the caller downgrades the row to `Failed`.
+    pub fn reserve(
+        &mut self,
+        record: Record,
+        per_payment_limit: u64,
+        daily_limit: u64,
+        now: i64,
+    ) -> Result<(), LimitVerdict> {
+        let verdict = check_limits(
+            self,
+            record.amount_sats,
+            per_payment_limit,
+            daily_limit,
+            now,
+        );
+        if verdict != LimitVerdict::Ok {
+            return Err(verdict);
+        }
+        let mut reserved = record;
+        reserved.state = PayState::Paying;
+        reserved.updated_at = now;
+        let _ = self.upsert(reserved);
+        Ok(())
+    }
+
     pub fn spent_since(&self, since: i64) -> u64 {
         self.by_address
             .values()
@@ -143,20 +177,54 @@ impl Ledger {
             .sum()
     }
 
+    /// Write, fsync, rename, fsync the directory.
+    ///
+    /// A plain write-then-rename still lets the kernel hold the bytes in cache.
+    /// Lose power there and the `Paying` row that was supposed to stop a retry
+    /// is simply gone, so the claim gets paid a second time on restart. The
+    /// sync is what makes the row a promise rather than a hope.
     fn flush(&self) -> std::io::Result<()> {
-        if let Some(parent) = self.path.parent() {
-            std::fs::create_dir_all(parent)?;
+        use std::io::Write;
+
+        let parent = self.path.parent();
+        if let Some(dir) = parent {
+            std::fs::create_dir_all(dir)?;
         }
         let file = LedgerFile {
             records: self.records(),
         };
         let json = serde_json::to_string_pretty(&file)?;
-        // A half-written ledger loses a preimage, which is the one thing that
-        // must never happen. Write to a sibling and rename.
+
         let tmp = self.path.with_extension("json.tmp");
-        std::fs::write(&tmp, json)?;
-        std::fs::rename(&tmp, &self.path)
+        {
+            let mut handle = std::fs::File::create(&tmp)?;
+            restrict_to_owner(&handle)?;
+            handle.write_all(json.as_bytes())?;
+            handle.sync_all()?;
+        }
+        std::fs::rename(&tmp, &self.path)?;
+        // The rename itself is metadata and needs its own sync.
+        if let Some(dir) = parent
+            && let Ok(handle) = std::fs::File::open(dir)
+        {
+            let _ = handle.sync_all();
+        }
+        Ok(())
     }
+}
+
+/// Every preimage the app has ever received lives in this file. Other users on
+/// the machine have no business reading it.
+#[cfg(unix)]
+fn restrict_to_owner(file: &std::fs::File) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))
+}
+
+// ponytail: Windows and friends keep the default ACL.
+#[cfg(not(unix))]
+fn restrict_to_owner(_file: &std::fs::File) -> std::io::Result<()> {
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -210,7 +278,9 @@ mod tests {
 
     fn ledger_with(records: Vec<Record>) -> Ledger {
         Ledger {
-            path: std::env::temp_dir().join("mc-desktop-test-never-written.json"),
+            path: std::env::temp_dir()
+                .join("magic-carpet-desktop-tests")
+                .join(format!("ledger-{}.json", std::process::id())),
             by_address: records
                 .into_iter()
                 .map(|r| (r.claim_address.clone(), r))
@@ -268,6 +338,41 @@ mod tests {
                 limit: 1_000,
                 spent: 800
             }
+        );
+    }
+
+    #[test]
+    fn a_reservation_takes_the_budget_before_the_next_claim_looks() {
+        // Two claims arriving together used to both read spent=0 and both pass
+        // a cap that fits one, because the check and the write were separated
+        // by the LNURL round trip.
+        let now = 1_000_000;
+        let mut ledger = ledger_with(vec![]);
+
+        assert_eq!(
+            ledger.reserve(record("a", 600, PayState::Due, now), 1_000, 1_000, now),
+            Ok(())
+        );
+        assert_eq!(
+            ledger.reserve(record("b", 600, PayState::Due, now), 1_000, 1_000, now),
+            Err(LimitVerdict::OverDaily {
+                limit: 1_000,
+                spent: 600
+            }),
+            "the second claim must see the first one's budget already gone"
+        );
+
+        assert_eq!(ledger.get("a").unwrap().state, PayState::Paying);
+        assert!(
+            ledger.get("b").is_none(),
+            "a refused claim reserves nothing"
+        );
+
+        // Releasing the first reservation frees the budget again.
+        let _ = ledger.set_state("a", PayState::Failed, now, |_| {});
+        assert_eq!(
+            ledger.reserve(record("b", 600, PayState::Due, now), 1_000, 1_000, now),
+            Ok(())
         );
     }
 
