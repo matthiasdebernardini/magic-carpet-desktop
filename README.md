@@ -1,3 +1,5 @@
+<img src="assets/icon.svg" alt="Magic Carpet icon" width="96" align="left">
+
 # Magic Carpet desktop
 
 Pays out your [Magic Carpet](https://magic-carpet.brainstorm.world) bounties
@@ -7,6 +9,10 @@ Magic Carpet is a Nostr bounty marketplace. Until now, an issuer who wanted
 unattended payouts had to hand their Nostr secret key to the instance operator.
 This app removes that step. The website still creates DLists and bounties; this
 app watches for claims and pays them.
+
+<br clear="left">
+
+![The home screen: your npub, wallet, status, the auto-pay arm switch, limits, and the bounty list](assets/screenshot-home.png)
 
 ## Download (macOS)
 
