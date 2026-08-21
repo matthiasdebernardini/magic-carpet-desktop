@@ -254,11 +254,15 @@ fn identity_rows(app: &App) -> Element<'_, Message> {
                     .height(Length::Fixed(7.0))
             )
             .style(theme::dot(armed)),
-            text(&app.status).size(12).color(if armed {
-                theme::ACCENT_300
-            } else {
-                theme::NEUTRAL_400
-            }),
+            text(&app.status)
+                .size(12)
+                .color(if armed {
+                    theme::ACCENT_300
+                } else {
+                    theme::NEUTRAL_400
+                })
+                .width(Fill),
+            ghost_sm("Copy report", Message::CopyReport),
         ]
         .spacing(8)
         .align_y(iced::Alignment::Center)
@@ -741,8 +745,20 @@ fn body_text<'a>(value: &'a str) -> Element<'a, Message> {
     text(value).size(13).color(theme::NEUTRAL_400).into()
 }
 
+/// The status line always carries the way to report it. A user who is stuck on
+/// step 1 of onboarding is exactly the user who needs to send someone the
+/// state, and they should not have to finish onboarding to do it.
 fn status_line(app: &App) -> Element<'_, Message> {
-    text(&app.status).size(12).color(theme::NEUTRAL_400).into()
+    row![
+        text(&app.status)
+            .size(12)
+            .color(theme::NEUTRAL_400)
+            .width(Fill),
+        ghost_sm("Copy report", Message::CopyReport),
+    ]
+    .spacing(8)
+    .align_y(iced::Alignment::Center)
+    .into()
 }
 
 fn primary<'a>(label: &'a str, message: Message) -> Element<'a, Message> {
@@ -823,6 +839,16 @@ fn commas(value: u64) -> String {
 fn hhmm_utc(unix_seconds: i64) -> String {
     let within_day = unix_seconds.rem_euclid(86_400);
     format!("{:02}:{:02}", within_day / 3600, (within_day % 3600) / 60)
+}
+
+/// The same clock with seconds. An event log needs them: several messages can
+/// land inside one minute, and their order is the whole story.
+pub fn hhmmss_utc(unix_seconds: i64) -> String {
+    format!(
+        "{}:{:02}",
+        hhmm_utc(unix_seconds),
+        unix_seconds.rem_euclid(60)
+    )
 }
 
 #[cfg(test)]

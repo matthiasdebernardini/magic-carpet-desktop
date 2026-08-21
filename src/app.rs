@@ -1,6 +1,6 @@
 //! App state, message loop, and the relay subscription.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use iced::{Element, Subscription, Task};
@@ -18,6 +18,11 @@ use crate::{coinos, relay, ui};
 /// fresh LNURL round trip and finishing one triggers another refresh, so with
 /// no delay the app would hammer the claimant's server in a tight loop.
 const RETRY_COOLDOWN_SECONDS: i64 = 15 * 60;
+
+/// How many status messages the event log keeps. The status line shows one at
+/// a time and the interesting one is usually three messages ago, so the log is
+/// what makes a bug report describe the run instead of the last instant of it.
+const EVENT_LOG_CAP: usize = 200;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Retry {
@@ -72,6 +77,7 @@ pub enum Message {
     BountiesLoaded(Result<Vec<Bounty>, String>),
     BountyLoaded(String, Result<Vec<Claim>, String>),
     CopyNpub,
+    CopyReport,
     RefreshBalance,
     BalanceLoaded(Option<u64>),
 
@@ -104,6 +110,9 @@ pub struct App {
     pub seen_claims: HashMap<String, BTreeMap<String, SeenClaim>>,
     pub balance_sats: Option<u64>,
     pub status: String,
+    /// Every status message, oldest first, with the time it was set. Capped at
+    /// [`EVENT_LOG_CAP`].
+    pub events: VecDeque<(i64, String)>,
 
     pub nsec_input: Secret,
     pub nwc_input: Secret,
@@ -153,7 +162,7 @@ impl App {
             let _ = config.save();
         }
 
-        let app = Self {
+        let mut app = Self {
             screen,
             rank_author_input: config.rank_author.clone(),
             per_payment_input: config.per_payment_limit_sats.to_string(),
@@ -164,7 +173,8 @@ impl App {
             claims: HashMap::new(),
             seen_claims: HashMap::new(),
             balance_sats: None,
-            status,
+            status: String::new(),
+            events: VecDeque::new(),
             nsec_input: Secret::empty(),
             nwc_input: Secret::empty(),
             keys,
@@ -172,6 +182,12 @@ impl App {
             client: None,
             in_flight: HashSet::new(),
         };
+
+        // A working keychain says nothing worth logging. A broken one is the
+        // first line of the bug report.
+        if !status.is_empty() {
+            app.note(status);
+        }
 
         let task = if app.screen == Screen::Home {
             // The balance needs its own round trip through the wallet, so
@@ -186,6 +202,131 @@ impl App {
 
     pub fn title(&self) -> String {
         "Magic Carpet".to_string()
+    }
+
+    /// Say something. The status line shows the newest message; the log keeps
+    /// the rest, so a report written after the fact still has the run in it.
+    fn note(&mut self, message: impl Into<String>) {
+        let message = message.into();
+        self.events
+            .push_back((crate::watcher::now(), message.clone()));
+        if self.events.len() > EVENT_LOG_CAP {
+            self.events.pop_front();
+        }
+        self.status = message;
+    }
+
+    /// Everything a helper needs to answer "what is my app doing", written as
+    /// a prompt so the user can paste it straight into a chat.
+    ///
+    /// SECURITY: nothing in here may touch a [`Secret`]. The nsec, the NWC URI
+    /// and the wallet password are bearer credentials, and this text is built
+    /// to be pasted to a stranger. There is no `expose()` call below and there
+    /// must never be one.
+    fn report(&self) -> String {
+        use std::fmt::Write as _;
+
+        let now = crate::watcher::now();
+        let mut out = String::new();
+
+        let _ = writeln!(
+            out,
+            "Here is the state of my Magic Carpet desktop app. Please help me with it.\n\n\
+             ## App\n\
+             - version: {}\n\
+             - os: {} {}\n\
+             - time (UTC): {} (unix {now})\n\
+             - screen: {:?}",
+            env!("CARGO_PKG_VERSION"),
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            ui::hhmmss_utc(now),
+            self.screen,
+        );
+
+        let armed_bounties: Vec<String> = self
+            .config
+            .auto_pay_bounties
+            .iter()
+            .map(|id| short8(id))
+            .collect();
+        let _ = writeln!(
+            out,
+            "\n## Identity & wallet\n\
+             - npub: {}\n\
+             - lightning address: {}\n\
+             - balance: {}\n\
+             - relay: {}\n\
+             - api: {}\n\
+             - rank author: {}\n\
+             - armed (kill switch): {}\n\
+             - limits: per payment {} sats, per day {} sats\n\
+             - auto-pay bounties: {} ({})",
+            self.config.npub.as_deref().unwrap_or("none"),
+            self.config.lightning_address.as_deref().unwrap_or("none"),
+            self.balance_sats
+                .map_or_else(|| "unknown".to_string(), |sats| format!("{sats} sats")),
+            self.config.relay_url,
+            self.config.api_base,
+            or_none(&self.config.rank_author),
+            self.config.auto_pay_enabled,
+            self.config.per_payment_limit_sats,
+            self.config.daily_limit_sats,
+            armed_bounties.len(),
+            or_none(&armed_bounties.join(", ")),
+        );
+
+        let _ = writeln!(out, "\n## Bounties ({})", self.bounties.len());
+        for bounty in &self.bounties {
+            let claims = self
+                .claims
+                .get(&bounty.id)
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            let _ = writeln!(
+                out,
+                "- {} · {} · {} · claims {}",
+                short8(&bounty.id),
+                or_none(bounty.criteria.trim()),
+                bounty.derived_status.as_deref().unwrap_or(&bounty.status),
+                claims.len(),
+            );
+            for claim in claims {
+                let _ = writeln!(
+                    out,
+                    "  - {} · {}{}",
+                    short8(&claim.event.pubkey),
+                    claim.payment_status.as_deref().unwrap_or("unknown"),
+                    auto_payment_note(claim),
+                );
+            }
+        }
+
+        let records = self.ledger.lock().map(|l| l.records()).unwrap_or_default();
+        let _ = writeln!(out, "\n## Ledger ({} records, last 50)", records.len());
+        for record in records.iter().take(50) {
+            let reason = record
+                .reason
+                .as_deref()
+                .map(|reason| format!(" · {reason}"))
+                .unwrap_or_default();
+            let _ = writeln!(
+                out,
+                "- {} {} {} {} sats {}{reason}",
+                ui::hhmmss_utc(record.updated_at),
+                short8(&record.bounty_id),
+                short8(&record.claimant_pubkey),
+                record.amount_sats,
+                record.state.label(),
+            );
+        }
+
+        let _ = writeln!(out, "\n## Recent events (last {EVENT_LOG_CAP})");
+        for (at, message) in &self.events {
+            let _ = writeln!(out, "- {} {message}", ui::hhmmss_utc(*at));
+        }
+
+        out
     }
 
     fn api(&self) -> Api {
@@ -303,7 +444,9 @@ impl App {
         }
 
         if let Some(id) = refused_bounties.first() {
-            self.status = format!("Bounty {id} is not issued by this npub, so it is not paid.");
+            self.note(format!(
+                "Bounty {id} is not issued by this npub, so it is not paid."
+            ));
         }
 
         let mut tasks = Vec::new();
@@ -349,7 +492,7 @@ impl App {
                         return self.adopt_keys(keys);
                     }
                     // The input itself is never echoed back into the message.
-                    Err(_) => self.status = "That is not a valid nsec or hex secret key.".into(),
+                    Err(_) => self.note("That is not a valid nsec or hex secret key."),
                 }
             }
             Message::SaveNwc => {
@@ -359,28 +502,28 @@ impl App {
                     Ok(_) => {
                         let address = NwcPayer::lightning_address(&uri);
                         if let Err(e) = secrets::store_nwc_uri(&uri) {
-                            self.status = format!("Could not save to the keychain: {e}");
+                            self.note(format!("Could not save to the keychain: {e}"));
                         } else {
                             self.nwc_uri = Some(uri);
                             self.config.lightning_address = address;
                             let _ = self.config.save();
                             self.screen = Screen::Home;
-                            self.status = "Wallet connected.".into();
+                            self.note("Wallet connected.");
                             return Task::batch([self.refresh_bounties(), self.balance_task()]);
                         }
                     }
-                    Err(e) => self.status = e.to_string(),
+                    Err(e) => self.note(e.to_string()),
                 }
             }
             Message::CreateCoinosWallet => {
-                self.status = "Opening a Coinos wallet…".into();
+                self.note("Opening a Coinos wallet…");
                 let username = coinos::suggest_username();
                 let password = coinos::generate_password();
                 // Keep the login before the network call: a signup that
                 // succeeds and then fails to report back would otherwise leave
                 // an account nobody can reach.
                 if let Err(e) = secrets::store_wallet_login(&username, &password) {
-                    self.status = format!("Could not save to the keychain: {e}");
+                    self.note(format!("Could not save to the keychain: {e}"));
                     return Task::none();
                 }
                 return Task::perform(
@@ -405,22 +548,22 @@ impl App {
             }
             Message::WalletCreated(Ok((uri, username, address))) => {
                 if let Err(e) = secrets::store_nwc_uri(&uri) {
-                    self.status = format!("Could not save to the keychain: {e}");
+                    self.note(format!("Could not save to the keychain: {e}"));
                 } else {
                     self.nwc_uri = Some(uri);
                     self.config.lightning_address = Some(address.clone());
                     self.config.wallet_username = Some(username.clone());
                     let _ = self.config.save();
                     self.screen = Screen::Home;
-                    self.status = format!(
+                    self.note(format!(
                         "Wallet ready at {address}. Your Coinos username is {username}; \
                          the password is in your keychain under \"coinos-login\". \
                          Save both somewhere else before you fund it."
-                    );
+                    ));
                     return Task::batch([self.refresh_bounties(), self.balance_task()]);
                 }
             }
-            Message::WalletCreated(Err(e)) => self.status = e,
+            Message::WalletCreated(Err(e)) => self.note(e),
 
             Message::WriteLud16 => {
                 let (Some(keys), Some(client), Some(address)) = (
@@ -428,10 +571,10 @@ impl App {
                     self.client.clone(),
                     self.config.lightning_address.clone(),
                 ) else {
-                    self.status = "Connect a wallet and wait for the relay first.".into();
+                    self.note("Connect a wallet and wait for the relay first.");
                     return Task::none();
                 };
-                self.status = "Updating your profile…".into();
+                self.note("Updating your profile…");
                 let relays = self.config.effective_zap_relays();
                 return Task::perform(
                     async move {
@@ -443,13 +586,13 @@ impl App {
                 );
             }
             Message::Lud16Written(Ok(())) => {
-                self.status = "Your profile now carries your lightning address.".into()
+                self.note("Your profile now carries your lightning address.")
             }
-            Message::Lud16Written(Err(e)) => self.status = format!("Profile update failed: {e}"),
+            Message::Lud16Written(Err(e)) => self.note(format!("Profile update failed: {e}")),
 
             Message::Relay(RelayEvent::Connected(client)) => {
                 self.client = Some(client);
-                self.status = "Watching the relay.".into();
+                self.note("Watching the relay.");
                 // Bounty state usually lands before the socket is up, and
                 // dispatch_payments does nothing without a client. Without this
                 // a claim made while the app was closed sits until someone
@@ -458,7 +601,7 @@ impl App {
             }
             Message::Relay(RelayEvent::Down(reason)) => {
                 self.client = None;
-                self.status = format!("Relay connection lost: {reason}");
+                self.note(format!("Relay connection lost: {reason}"));
             }
             Message::Relay(RelayEvent::Claim(event)) => {
                 let (Some(coordinate), Some(address)) = (
@@ -491,7 +634,7 @@ impl App {
                             rank: None,
                         },
                     );
-                self.status = format!("New claim on bounty {}.", bounty.id);
+                self.note(format!("New claim on bounty {}.", bounty.id));
 
                 let mut tasks = vec![self.refresh_bounty(bounty.id.clone())];
                 if let (Some(client), Ok(rank_author), Ok(claimant)) = (
@@ -517,6 +660,9 @@ impl App {
                     .find(|b| b.id == bounty_id)
                     .map(|b| b.min_rank(self.config.min_rank_default))
                     .unwrap_or(self.config.min_rank_default);
+                // The refusal is worded here but said afterwards: `seen` holds
+                // a mutable borrow of `self` that `note` would collide with.
+                let mut refusal = None;
                 if let Some(seen) = self
                     .seen_claims
                     .get_mut(&bounty_id)
@@ -524,11 +670,14 @@ impl App {
                 {
                     seen.rank = Some(rank);
                     if rank < min_rank {
-                        self.status = format!(
+                        refusal = Some(format!(
                             "Claim by {}… — rank {rank}, below this bounty's minimum of {min_rank}, not paying.",
                             &seen.claimant[..seen.claimant.len().min(12)]
-                        );
+                        ));
                     }
+                }
+                if let Some(message) = refusal {
+                    self.note(message);
                 }
             }
             Message::Relay(RelayEvent::Receipt(event)) => {
@@ -545,23 +694,26 @@ impl App {
                     .collect();
                 return Task::batch(tasks);
             }
-            Message::BountiesLoaded(Err(e)) => {
-                self.status = format!("Could not load bounties: {e}")
-            }
+            Message::BountiesLoaded(Err(e)) => self.note(format!("Could not load bounties: {e}")),
             Message::BountyLoaded(id, Ok(claims)) => {
                 self.claims.insert(id, claims);
                 return self.dispatch_payments();
             }
             Message::BountyLoaded(id, Err(e)) => {
-                self.status = format!("Could not load bounty {id}: {e}")
+                self.note(format!("Could not load bounty {id}: {e}"))
             }
 
             Message::CopyNpub => {
                 let Some(npub) = self.config.npub.clone() else {
                     return Task::none();
                 };
-                self.status = "npub copied.".into();
+                self.note("npub copied.");
                 return iced::clipboard::write(npub);
+            }
+            Message::CopyReport => {
+                let report = self.report();
+                self.note("Report copied. Paste it to Matthias.");
+                return iced::clipboard::write(report);
             }
             Message::RefreshBalance => return self.balance_task(),
             Message::BalanceLoaded(sats) => self.balance_sats = sats,
@@ -577,11 +729,11 @@ impl App {
                 if on && let Ok(mut l) = self.ledger.lock() {
                     let _ = l.clear_blocked();
                 }
-                self.status = if on {
-                    "Auto-pay armed.".into()
+                self.note(if on {
+                    "Auto-pay armed."
                 } else {
-                    "Auto-pay halted. Nothing will be paid.".into()
-                };
+                    "Auto-pay halted. Nothing will be paid."
+                });
                 return self.dispatch_payments();
             }
             Message::SaveSettings => {
@@ -595,7 +747,7 @@ impl App {
                 if author.is_empty() || PublicKey::from_hex(&author).is_ok() {
                     self.config.rank_author = author;
                 } else {
-                    self.status = "The rank author must be 64 hex characters.".into();
+                    self.note("The rank author must be 64 hex characters.");
                     return Task::none();
                 }
                 let _ = self.config.save();
@@ -604,13 +756,13 @@ impl App {
                 if let Ok(mut l) = self.ledger.lock() {
                     let _ = l.clear_blocked();
                 }
-                self.status = "Settings saved.".into();
+                self.note("Settings saved.");
                 return self.dispatch_payments();
             }
 
             Message::PayFinished(attempt) => {
                 self.in_flight.remove(&attempt.claim_address);
-                self.status = format!("{}: {}", attempt.state.label(), attempt.detail);
+                self.note(format!("{}: {}", attempt.state.label(), attempt.detail));
                 return self.refresh_bounty(attempt.bounty_id);
             }
 
@@ -624,12 +776,12 @@ impl App {
         let nsec = match keys.secret_key().to_bech32() {
             Ok(v) => Secret::new(v),
             Err(e) => {
-                self.status = format!("Could not encode the key: {e}");
+                self.note(format!("Could not encode the key: {e}"));
                 return Task::none();
             }
         };
         if let Err(e) = secrets::store_nsec(&nsec) {
-            self.status = format!("Could not save to the keychain: {e}");
+            self.note(format!("Could not save to the keychain: {e}"));
             return Task::none();
         }
         let npub = keys.public_key().to_bech32().unwrap_or_default();
@@ -641,7 +793,9 @@ impl App {
         } else {
             Screen::Onboarding(OnboardStep::Wallet)
         };
-        self.status = format!("Your npub is {npub}. Send it to whoever vouches for you.");
+        self.note(format!(
+            "Your npub is {npub}. Send it to whoever vouches for you."
+        ));
         self.refresh_bounties()
     }
 
@@ -693,7 +847,7 @@ impl App {
         }
         drop(ledger);
         if !hits.is_empty() {
-            self.status = "Zap receipt seen.".into();
+            self.note("Zap receipt seen.");
         }
         Task::none()
     }
@@ -742,6 +896,29 @@ impl App {
             watch,
         )
         .map(Message::Relay)
+    }
+}
+
+/// Eight hex characters tell two ids apart and keep a report line readable.
+fn short8(value: &str) -> String {
+    value.chars().take(8).collect()
+}
+
+/// Report lines say "none" rather than trailing off into whitespace.
+fn or_none(value: &str) -> &str {
+    if value.is_empty() { "none" } else { value }
+}
+
+/// The server's own view of a claim, when it has one.
+fn auto_payment_note(claim: &Claim) -> String {
+    let Some(row) = &claim.auto_payment else {
+        return String::new();
+    };
+    let state = row.state.as_deref().unwrap_or("unknown");
+    // ast-grep-ignore: match-option-verbose
+    match row.reason.as_deref() {
+        Some(reason) => format!(" · auto-pay {state} · {reason}"),
+        None => format!(" · auto-pay {state}"),
     }
 }
 
@@ -812,6 +989,72 @@ fn watch(key: &WatchKey) -> impl futures::Stream<Item = RelayEvent> + use<> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const FAKE_NSEC: &str = "nsec1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqsl8ef4x";
+    const FAKE_NWC: &str = "nostr+walletconnect://ab?relay=wss://r&secret=deadbeefcafe";
+
+    /// An app mid-onboarding, with both secret inputs half typed in. Built by
+    /// hand so the test never touches the OS keychain.
+    fn app_holding_secrets() -> App {
+        App {
+            screen: Screen::Home,
+            config: Config::default(),
+            ledger: Arc::new(Mutex::new(Ledger::load(
+                &std::env::temp_dir().join("magic-carpet-desktop-tests-absent"),
+            ))),
+            bounties: Vec::new(),
+            claims: HashMap::new(),
+            seen_claims: HashMap::new(),
+            balance_sats: Some(4_094),
+            status: String::new(),
+            events: VecDeque::new(),
+            nsec_input: Secret::new(FAKE_NSEC),
+            nwc_input: Secret::new(FAKE_NWC),
+            rank_author_input: String::new(),
+            per_payment_input: "1000".into(),
+            daily_input: "5000".into(),
+            keys: None,
+            nwc_uri: Some(Secret::new(FAKE_NWC)),
+            client: None,
+            in_flight: HashSet::new(),
+        }
+    }
+
+    #[test]
+    fn the_report_describes_the_run_and_carries_no_secret() {
+        let mut app = app_holding_secrets();
+        app.note("Watching the relay.");
+        let report = app.report();
+
+        assert!(report.contains("## Recent events"), "{report}");
+        assert!(report.contains("Watching the relay."), "{report}");
+        assert!(report.contains("## Ledger"), "{report}");
+        assert!(report.contains("4094 sats"), "{report}");
+
+        // This text gets pasted into someone else's chat window.
+        assert!(!report.contains(FAKE_NSEC), "leaked the nsec: {report}");
+        assert!(
+            !report.contains(FAKE_NWC),
+            "leaked the wallet URI: {report}"
+        );
+        assert!(!report.contains("nsec1"), "leaked an nsec: {report}");
+        assert!(!report.contains("secret="), "leaked a wallet URI: {report}");
+        assert!(
+            !report.contains("deadbeef"),
+            "leaked a wallet URI: {report}"
+        );
+    }
+
+    #[test]
+    fn the_event_log_keeps_the_newest_messages_and_drops_the_rest() {
+        let mut app = app_holding_secrets();
+        for n in 0..EVENT_LOG_CAP + 10 {
+            app.note(format!("message {n}"));
+        }
+        assert_eq!(app.events.len(), EVENT_LOG_CAP);
+        assert_eq!(app.events.front().unwrap().1, "message 10");
+        assert_eq!(app.status, format!("message {}", EVENT_LOG_CAP + 9));
+    }
 
     #[test]
     fn no_message_can_carry_a_secret_into_a_log() {
