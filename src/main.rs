@@ -15,6 +15,7 @@ mod ledger;
 mod pay;
 mod relay;
 mod secrets;
+mod theme;
 mod ui;
 mod watcher;
 mod zap;
@@ -22,6 +23,7 @@ mod zap;
 fn main() -> iced::Result {
     iced::application(app::App::new, app::App::update, app::App::view)
         .title(app::App::title)
+        .theme(theme::nocturne())
         .subscription(app::App::subscription)
         .window_size((900.0, 720.0))
         .run()
