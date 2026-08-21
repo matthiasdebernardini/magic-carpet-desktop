@@ -1,0 +1,126 @@
+id: is-ok-then-unwrap
+language: rust
+severity: warning
+rule:
+  all:
+    # Only the bare `if res.is_ok()` form is reported. `if res.is_ok() && x`
+    # cannot become `if let Ok(v) = res` on its own — `x` has to stay nested or
+    # turn into a let-chain — and the note has no exact rewrite for it, so the
+    # conjunction variants were removed rather than advise a rewrite that
+    # changes the program.
+    - pattern: |
+        if $RES.is_ok() {
+          $$$
+        }
+    # Only the THEN branch counts: an unwrap in the `else` arm is a different
+    # (and usually legitimate) shape that `if let Ok` does not fix.
+    # `.clone().unwrap()` is absent on purpose: it leaves the original usable,
+    # which `if let Ok(v) = res` does not, and `if let Ok(v) = res.clone()`
+    # clones on the Err path too. Neither is a straight refactor.
+    - has:
+        field: consequence
+        has:
+          stopBy: end
+          any:
+            - pattern: $RES.unwrap()
+            - pattern: $RES.expect($$$)
+            - pattern: $RES.as_ref().unwrap()
+            - pattern: $RES.as_mut().unwrap()
+            - pattern: $RES.as_ref().expect($$$)
+    # Rebinding or reassigning the receiver inside the branch means the
+    # `unwrap()` no longer inspects the value `is_ok()` tested.
+    - not:
+        has:
+          field: consequence
+          has:
+            stopBy: end
+            any:
+              - pattern: $RES = $NEW
+              - pattern: let $RES = $NEW;
+              - pattern: "let mut $RES = $NEW;"
+              - pattern: "let $RES: $NT = $NEW;"
+    # Skip inline `#[cfg(test)] mod tests` (also cfg(all(test, ..)) / cfg(any(test, ..))),
+    # tolerating one extra attribute or a comment between the attribute and the mod.
+    # Deliberately does NOT match cfg(not(test)), which gates production code.
+    - not:
+        inside:
+          stopBy: end
+          kind: mod_item
+          follows:
+            any:
+              - kind: attribute_item
+                regex: "cfg\\((?:(?:all|any)\\()?\\s*test\\s*[,)]"
+              - kind: attribute_item
+                follows:
+                  kind: attribute_item
+                  regex: "cfg\\((?:(?:all|any)\\()?\\s*test\\s*[,)]"
+              - kind: line_comment
+                follows:
+                  kind: attribute_item
+                  regex: "cfg\\((?:(?:all|any)\\()?\\s*test\\s*[,)]"
+              - kind: block_comment
+                follows:
+                  kind: attribute_item
+                  regex: "cfg\\((?:(?:all|any)\\()?\\s*test\\s*[,)]"
+constraints:
+  # The receiver must be a plain binding. `if make().is_ok() { make().unwrap() }`
+  # calls the fallible thing twice; binding once is a behavior change, not a
+  # refactor, so it is out of scope.
+  RES:
+    kind: identifier
+ignores:
+  - "**/tests/**"
+  - "**/benches/**"
+  - "**/examples/**"
+  - "vendor/**"
+  - "target/**"
+  - ".claude/worktrees/**"
+message: |
+  `if r.is_ok()` + `r.unwrap()`/`r.expect()` — use `if let Ok(v) = r` to bind once.
+note: |
+  Replace:
+    fn doubled(result: Result<u32, String>) -> Option<u32> {
+        if result.is_ok() {
+            Some(result.unwrap().saturating_mul(2))
+        } else {
+            None
+        }
+    }
+  with:
+    fn doubled(result: Result<u32, String>) -> Option<u32> {
+        if let Ok(value) = result {
+            Some(value.saturating_mul(2))
+        } else {
+            None
+        }
+    }
+  Same signature, same return value for every input, no side effects either
+  way. The only change is that the value is bound once instead of tested and
+  then re-unwrapped, which deletes the panic site.
+
+  Ownership: both forms move `res` on the Ok path — `unwrap()` takes `self` by
+  value — so the rewrite costs you nothing the original kept. If the original
+  borrowed instead (`res.as_ref().unwrap()`) and you still need `res`
+  afterwards, keep borrowing: `if let Ok(v) = res.as_ref()` (or `&res`) binds
+  `v: &T` and leaves `res` intact. The `else` arm of an `if let` is not dead
+  either — `res` is still usable there.
+
+  Documented limits:
+    - The receiver must be a plain identifier. `if make().is_ok() {
+      make().unwrap() }` calls the fallible thing twice; collapsing that to
+      one call changes behavior, so it is not reported.
+    - A branch that reassigns or shadows the receiver is skipped — the
+      `unwrap()` there inspects a different value than `is_ok()` tested.
+    - Only the bare `if res.is_ok()` form is recognised. Conjunctions
+      (`if res.is_ok() && x`) were removed: `if let Ok(v) = res` alone drops
+      `x`, and the correct rewrite is either a nested `if` or a let-chain,
+      which this rule cannot pick for you.
+    - `.clone().unwrap()` is not reported. It leaves the original usable and
+      `if let Ok(v) = res` does not; `if let Ok(v) = res.clone()` clones on
+      the Err path too. Neither direction is a straight refactor.
+    - An unwrap inside a macro argument (`println!("{}", res.unwrap())`) is
+      invisible: tree-sitter parses macro bodies as unparsed token trees.
+    - An unwrap in the `else` branch is intentionally not reported.
+    - clippy::unnecessary_unwrap is default-on and runs earlier in the
+      pre-commit hook, so it usually fires first; treat this as a backstop.
+  The Option twin is [[is-some-then-unwrap]].

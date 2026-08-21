@@ -1,0 +1,92 @@
+id: large-tuple-return
+language: rust
+severity: hint
+rule:
+  all:
+    - kind: function_item
+    # A 4th element in the return tuple. `ofRule` is load-bearing: comments are
+    # named children, so a bare `nthChild: 4` counts a rustfmt-style commented
+    # 3-tuple as 6 elements. `regex: ".+"` keeps empty/anonymous nodes out of
+    # the count.
+    - has:
+        field: return_type
+        kind: tuple_type
+        has:
+          all:
+            - regex: ".+"
+            - not:
+                any:
+                  - kind: line_comment
+                  - kind: block_comment
+            - nthChild:
+                position: 4
+                ofRule:
+                  all:
+                    - regex: ".+"
+                    - not:
+                        any:
+                          - kind: line_comment
+                          - kind: block_comment
+    # Inline unit tests are not production reading load.
+    - not:
+        inside:
+          stopBy: end
+          kind: mod_item
+          follows:
+            stopBy:
+              not:
+                kind: attribute_item
+            kind: attribute_item
+            regex: "cfg\\(test\\)"
+ignores:
+  - "**/tests/**"
+  - "**/benches/**"
+  - "**/examples/**"
+  - "vendor/**"
+  - "target/**"
+  - ".claude/worktrees/**"
+  - "**/generated/**"
+  - "**/*.pb.rs"
+message: >-
+  A 4+ element tuple return makes every caller memorize positions, and any two
+  same-typed neighbours can be swapped without the compiler noticing. Return a
+  named record when the elements have domain meaning.
+note: |
+  BEFORE (four positional slots, two of them the same type — `.0` and `.1` are
+  interchangeable to the compiler and indistinguishable to the reader):
+    fn snapshot(a: &Account) -> (Money, Money, bool, UserId) {
+        (a.total, a.pending, a.frozen, a.owner_id)
+    }
+
+  AFTER (the same four values in the same order, now named; call sites change
+  from `s.0` to `s.total`):
+    struct AccountSnapshot {
+        total: Money,
+        pending: Money,
+        frozen: bool,
+        owner_id: UserId,
+    }
+
+    fn snapshot(a: &Account) -> AccountSnapshot {
+        AccountSnapshot {
+            total: a.total,
+            pending: a.pending,
+            frozen: a.frozen,
+            owner_id: a.owner_id,
+        }
+    }
+
+  Pure regrouping: no value is added, dropped, or retyped. Destructuring callers
+  (`let (total, pending, frozen, owner) = snapshot(a);`) become struct patterns
+  or field reads.
+
+  Documented limits (deliberate, not bugs):
+    - Threshold is 4. Pairs and triples are left alone; `(T, bool)` and
+      `(usize, usize, usize)` read fine.
+    - Only the return type NODE is inspected. A tuple wrapped in another type
+      (`-> Result<(A, B, C, D), E>`, `-> Option<(A, B, C, D)>`) is not reported,
+      even though the caller still faces four positions.
+    - Type aliases hide the shape: `type Snapshot = (A, B, C, D);` used as the
+      return type is silent, because the signature names one type.
+    - `#[cfg(test)] mod ...` is skipped in any attribute order, but only when the
+      `#[cfg(test)]` sits in the attribute run directly above the `mod`.

@@ -1,0 +1,93 @@
+id: await-in-loop
+language: rust
+severity: off
+rule:
+  kind: for_expression
+  all:
+    # The awaited expression must be a *call* — `f(x).await`. A loop that
+    # awaits an already-spawned handle (`for h in handles { h.await }`) is the
+    # join half of a concurrent fan-out and is correct as written.
+    - has:
+        field: body
+        has:
+          kind: await_expression
+          stopBy: end
+          has:
+            kind: call_expression
+    # Retry / backoff loops iterate a numeric range; they are sequential by
+    # design. Fan-out loops iterate a collection. Only the latter is N+1.
+    - not:
+        has:
+          field: value
+          kind: range_expression
+    # `for x in xs { handles.push(tokio::spawn(async move { ... .await })) }`
+    # is already concurrent — the await lives in a spawned future.
+    - not:
+        has:
+          field: body
+          has:
+            kind: async_block
+            stopBy: end
+ignores:
+  - "**/tests/**"
+  - "**/benches/**"
+  - "**/examples/**"
+  - "vendor/**"
+  - ".claude/worktrees/**"
+  - "target/**"
+message: |
+  Sequential `.await` inside a `for` over a collection — one network / database
+  round trip per element (the N+1 query shape). Latency is O(n * rtt) instead of
+  O(rtt). Batch the query, or run the futures concurrently.
+note: |
+  severity: off — this is a REVIEW TRIGGER, not a CI gate. Run it explicitly:
+    sg scan --error=await-in-loop
+  Sequential awaits are sometimes required (ordered writes inside one
+  transaction, rate-limited upstreams, early exit on first hit). A human or an
+  AI review agent decides; automation does not.
+
+  BEFORE (N+1: one `visit_meal_ids` round trip per row):
+    async fn list_visits(tx: &mut Tx, rows: Vec<VisitRow>) -> Result<Vec<Json>, Error> {
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            let meal_ids = visit_meal_ids(tx, r.id).await?;
+            out.push(to_json(r, meal_ids));
+        }
+        Ok(out)
+    }
+
+  AFTER, option 1 — one batched query. Same signature, same values in the same
+  order, same first error propagated; n round trips become 1:
+    async fn list_visits(tx: &mut Tx, rows: Vec<VisitRow>) -> Result<Vec<Json>, Error> {
+        let ids: Vec<Uuid> = rows.iter().map(|r| r.id).collect();
+        let mut by_visit = visit_meal_ids_batch(tx, &ids).await?;
+        let out = rows
+            .into_iter()
+            .map(|r| {
+                let meal_ids = by_visit.remove(&r.id).unwrap_or_default();
+                to_json(r, meal_ids)
+            })
+            .collect();
+        Ok(out)
+    }
+
+  AFTER, option 2 — concurrent fan-out, when each call must stay separate:
+    use futures::stream::{self, StreamExt, TryStreamExt};
+
+    async fn list_visits(pool: &PgPool, rows: Vec<VisitRow>) -> Result<Vec<Json>, Error> {
+        stream::iter(rows)
+            .map(|r| async move { Ok(to_json(r, visit_meal_ids(pool, r.id).await?)) })
+            .buffered(8)
+            .try_collect()
+            .await
+    }
+    // Same output order and the same error value (`buffered` yields in input
+    // order), but this one is NOT side-effect equivalent: up to 8 requests are
+    // in flight, so calls that BEFORE would never have made after an early
+    // failure do get issued. Use option 1 for writes inside a transaction.
+
+  Documented limits: the rule only fires when the awaited expression is a
+  call, and never on `for i in 0..n` — retry/backoff loops are sequential by
+  design and a `for h in handles { h.await }` join is already the concurrent
+  half of a fan-out. A sequential await hidden behind a helper that takes a
+  closure (`try_for_each`, `for_each_concurrent`) is outside the pattern.

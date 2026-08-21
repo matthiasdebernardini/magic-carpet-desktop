@@ -1,0 +1,132 @@
+id: deeply-nested-if
+language: rust
+severity: warning
+rule:
+  all:
+    # Three `if`s nested through the consequence (never the `else`) branch.
+    # Each participating `if` must be a plain boolean `if`: the `let_condition`
+    # exclusion is scoped to that if's OWN condition, so one `if let` elsewhere
+    # in the subtree can no longer silence a real pyramid.
+    #
+    # The descents stop at closures, nested fns, async blocks and loops: a
+    # callback or a loop body is a separate reasoning scope, and "invert into a
+    # guard clause with an early return" is not the fix for a loop-body filter.
+    - kind: if_expression
+    - not:
+        has:
+          field: condition
+          kind: let_condition
+    - has:
+        field: consequence
+        has:
+          stopBy:
+            any:
+              - kind: closure_expression
+              - kind: function_item
+              - kind: async_block
+              - kind: for_expression
+              - kind: while_expression
+              - kind: loop_expression
+          kind: if_expression
+          all:
+            - not:
+                has:
+                  field: condition
+                  kind: let_condition
+            - has:
+                field: consequence
+                has:
+                  stopBy:
+                    any:
+                      - kind: closure_expression
+                      - kind: function_item
+                      - kind: async_block
+                      - kind: for_expression
+                      - kind: while_expression
+                      - kind: loop_expression
+                  kind: if_expression
+                  not:
+                    has:
+                      field: condition
+                      kind: let_condition
+    # Inline unit tests are not production reading load.
+    - not:
+        inside:
+          stopBy: end
+          kind: mod_item
+          follows:
+            stopBy:
+              not:
+                kind: attribute_item
+            kind: attribute_item
+            regex: "cfg\\(test\\)"
+ignores:
+  - "**/tests/**"
+  - "**/benches/**"
+  - "**/examples/**"
+  - "vendor/**"
+  - "target/**"
+  - ".claude/worktrees/**"
+  - "**/generated/**"
+  - "**/*.pb.rs"
+message: >-
+  Three plain if expressions are nested through success branches. Flatten with
+  guard clauses only when failure should leave this scope; otherwise extract a
+  helper or name the combined predicate, so later work is not skipped.
+note: |
+  BEFORE (3 nested ifs, reader must hold 3 conditions in working memory):
+      fn transfer(account: &mut Account, amount: u64) -> Result<(), Error> {
+          if account.is_active {
+              if account.kyc_verified {
+                  if account.balance >= amount {
+                      account.debit(amount);
+                      return Ok(());
+                  }
+                  return Err(Error::Insufficient);
+              }
+              return Err(Error::KycRequired);
+          }
+          Err(Error::Frozen)
+      }
+
+  AFTER (guard clauses, happy path stays flat — same signature, and every input
+  produces the same Result and the same call to `debit`):
+      fn transfer(account: &mut Account, amount: u64) -> Result<(), Error> {
+          if !account.is_active { return Err(Error::Frozen); }
+          if !account.kyc_verified { return Err(Error::KycRequired); }
+          if account.balance < amount { return Err(Error::Insufficient); }
+          account.debit(amount);
+          Ok(())
+      }
+
+  Every `else` path in BEFORE returns the same error AFTER returns; the receiver
+  is `&mut` in both, because `debit` needs it. If your BEFORE really does fall
+  through to a single `Ok(())` on every branch, say so and keep that behavior —
+  do not let the guard-clause rewrite quietly invent error paths.
+
+  GUARD CLAUSES ARE NOT ALWAYS THE FIX. An early `return` only preserves
+  behavior when failing the condition really should leave the whole scope. If
+  work still has to run after the outer `if` — a loop body that continues, a
+  cleanup step, an accumulator update — an early return changes behavior.
+  There, extract the nest into a helper that returns a value, or name the
+  combined predicate:
+      let eligible = account.is_active && account.kyc_verified;
+      if eligible && account.balance >= amount { account.debit(amount); }
+      audit_log.record(account.id);   // still runs either way
+
+  Documented limits (deliberate, not bugs):
+    - Nesting is only counted through the `consequence` branch. An `else if`
+      chain reads top-to-bottom and is not reported.
+    - The walk stops at closures, nested `fn` items, `async` blocks and loops.
+      `if a { spawn(|| { if b { if c { } } }) }` and
+      `if a { if b { for x in xs { if c { } } } }` are silent; a callback body and
+      a loop body are separate scopes, and the loop case is a filter that wants
+      `continue`, not an early return. `clippy::cognitive_complexity` is the gate
+      for those shapes.
+    - `if let` / `let ... else` chains are out of scope. Each participating `if`
+      must have a plain boolean condition; a 3-deep `if let` pyramid is not
+      reported by this rule (flatten it with `?`, `ok_or`, or `let ... else`).
+    - `#[cfg(test)] mod ...` is skipped in any attribute order, but only when the
+      `#[cfg(test)]` sits in the attribute run directly above the `mod`.
+    - A 4-deep nest reports twice (once per eligible outer `if`). That is
+      intentional: each report names a different `if` you can flatten.

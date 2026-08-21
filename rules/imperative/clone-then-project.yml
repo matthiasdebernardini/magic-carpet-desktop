@@ -1,0 +1,76 @@
+id: clone-then-project
+language: rust
+severity: warning
+rule:
+  any:
+    # `x.clone().len()` / `.iter()` / `.to_string()` ... — a deep copy made
+    # only to run a borrowing, read-only method on the temporary.
+    - kind: call_expression
+      has:
+        field: function
+        kind: field_expression
+        all:
+          - has:
+              field: value
+              pattern: $RECV.clone()
+          - has:
+              field: field
+              regex: '^(iter|iter_mut|len|is_empty|to_string|to_owned|as_str|as_slice|as_ref|as_deref|contains|contains_key|starts_with|ends_with|first|last|keys|values|chars|lines|bytes|count|trim|to_vec)$'
+    # `x.clone().field` — whole struct deep-copied to read one field.
+    - kind: field_expression
+      all:
+        - has:
+            field: value
+            pattern: $RECV.clone()
+        - has:
+            field: field
+            kind: field_identifier
+        - not:
+            inside:
+              kind: call_expression
+              field: function
+ignores:
+  - "**/tests/**"
+  - "**/benches/**"
+  - "**/examples/**"
+  - "vendor/**"
+  - ".claude/worktrees/**"
+  - "target/**"
+message: |
+  Deep copy made only to read from the copy. `.clone()` here allocates a whole
+  value that is dropped at the end of the statement; borrow the original
+  instead, or clone the single field you actually need.
+note: |
+  BEFORE (a full Vec deep-copied every repaint, a whole struct copied to read
+  one String):
+    fn render(&self, ui: &mut Ui) -> usize {
+        for (idx, vault) in self.vaults.clone().iter().enumerate() {
+            self.display_psbt(idx, vault, ui);
+        }
+        let n = self.vaults.clone().len();
+        let name = self.selected.clone().name;
+        ui.label(name);
+        n
+    }
+
+  AFTER (same signature, same values, same order, same side effects; the
+  temporaries are gone):
+    fn render(&self, ui: &mut Ui) -> usize {
+        for (idx, vault) in self.vaults.iter().enumerate() {
+            self.display_psbt(idx, vault, ui);
+        }
+        let n = self.vaults.len();
+        let name = self.selected.name.clone();
+        ui.label(name);
+        n
+    }
+  The clone in BEFORE is a temporary that lives only to the end of its
+  statement, so nothing observable depends on it — `name` is still an owned
+  String, cloned from one field instead of from the whole struct.
+
+  Documented limits: the read-only method list is fixed (iter, len, is_empty,
+  to_string, contains, first, keys, ...). `x.clone().my_read()` on a project's
+  own borrowing method is not flagged, and a `.clone()` whose result is moved
+  or mutated (`let mut v = xs.clone(); v.push(y);`) is correctly left alone.
+  Clippy's `redundant_clone` is nursery-only and does not run under
+  `-D warnings`, so this shape survives the normal clippy gate.

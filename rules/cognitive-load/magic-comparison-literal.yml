@@ -1,0 +1,111 @@
+id: magic-comparison-literal
+language: rust
+severity: off
+rule:
+  kind: binary_expression
+  all:
+    - has:
+        field: operator
+        regex: "^(==|!=)$"
+    # The literal may sit behind parentheses and/or a leading `-` (`-42`, `(42)`,
+    # `-(42)`), so descend through those wrappers and stop at anything else —
+    # that keeps `foo(42) == x` and `x == y + 42` out.
+    # The carve-out must tolerate radix prefixes, leading zeros, underscores and
+    # integer suffixes: the literal's TEXT is what gets matched, so a bare
+    # "^(0|1)$" silently failed on 0u8, 1usize, 0x0, 0b0 and 1_u32.
+    - any:
+        # Positive literal through parentheses. 0 and 1 are exempt.
+        - has:
+            stopBy:
+              not:
+                kind: parenthesized_expression
+            kind: integer_literal
+            not:
+              regex: "^(0[xXoObB])?0*[01]_*([iu](8|16|32|64|128|size))?$"
+        # Negative literal through parentheses. Only -0 is exempt: `-1` is a
+        # sentinel often enough that it is worth reading, and a separate branch
+        # is what lets the magnitude 1 stay exempt on the positive side.
+        - has:
+            stopBy:
+              not:
+                kind: parenthesized_expression
+            all:
+              - kind: unary_expression
+              - regex: "^-"
+              - has:
+                  stopBy:
+                    not:
+                      kind: parenthesized_expression
+                  kind: integer_literal
+                  not:
+                    regex: "^(0[xXoObB])?0+_*([iu](8|16|32|64|128|size))?$"
+    # `parts.len() == 2` is an arity check, not a number->meaning mapping.
+    # The descent traverses parentheses so `(parts.len()) == 2` is exempt too.
+    - not:
+        has:
+          stopBy:
+            not:
+              kind: parenthesized_expression
+          kind: call_expression
+          regex: "\\.len\\(\\)$"
+ignores:
+  - "**/tests/**"
+  - "**/benches/**"
+  - "**/examples/**"
+  - "vendor/**"
+  - "target/**"
+  - ".claude/worktrees/**"
+  - "**/generated/**"
+  - "**/*.pb.rs"
+message: >-
+  Magic numeric literal in an equality/inequality comparison forces readers to
+  memorize a number->meaning mapping. Replace it with a named const or enum
+  variant.
+note: |
+  HOW THIS RULE RUNS: it ships at `severity: off` — plain `sg scan` (CI) and the
+  pre-commit hook never report it. Enable it for a review pass:
+      sg scan --error=magic-comparison-literal src/
+  Judge each hit; do not bulk-fix.
+
+  BEFORE:
+    struct Account { kind: u8, /* ... */ }
+
+    fn check(account: &Account, response: &Response) {
+        if account.kind == 3 { freeze(account); }        // what is 3?
+        if response.status == 418 { ban_user(); }        // the reader must memorize 418
+    }
+
+  AFTER (behavior-equivalent: every type is unchanged, every branch and call is
+  unchanged, and the two numbers now carry their names):
+    const SAVINGS_KIND: u8 = 3;
+    const TEAPOT_BANNED: u16 = 418;
+
+    struct Account { kind: u8, /* ... */ }
+
+    fn check(account: &Account, response: &Response) {
+        if account.kind == SAVINGS_KIND { freeze(account); }
+        if response.status == TEAPOT_BANNED { ban_user(); }
+    }
+
+  SEPARATE FOLLOW-UP, NOT PART OF THIS FIX: `kind: u8` can become an enum, which
+  is the better end state. It is a domain migration, not a rename — `u8` could
+  hold values the enum cannot, and the serialization/decoding of the field
+  changes with it. Do it as its own change, pin the discriminants, and decide
+  explicitly what happens to out-of-range values:
+    #[derive(PartialEq)]
+    #[repr(u8)]
+    enum AccountKind { Checking = 0, Savings = 3 }
+
+  Documented limits (deliberate, not bugs):
+    - Equality and inequality only (`==`, `!=`). Ordered comparisons
+      (`x > 100`), floats, chars and match patterns are out of scope.
+    - 0 and 1 are excluded in every spelling (0u8, 1usize, 0x0, 0b0, 1_u32, 00).
+      Negative literals are read on their own: `x == -1` DOES fire, because a
+      negative one is usually a sentinel. Only `-0` is exempt.
+    - `.len()` comparisons are excluded: `parts.len() == 2`, `hex.len() != 6` are
+      arity checks with no mapping to memorize. An audit of ~90k LOC found those
+      were roughly half the hits.
+    - HTTP status literals (`response.status != 200`) still fire. They sit at the
+      edge of what anyone would bother naming — dismiss them if you disagree.
+    - Only a literal directly under the comparison (through `-` and parentheses)
+      is seen. `x == y + 42` and `x == SIZE * 42` are not reported.

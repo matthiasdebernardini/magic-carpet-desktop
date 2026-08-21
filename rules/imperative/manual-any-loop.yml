@@ -1,0 +1,96 @@
+id: manual-any-loop
+language: rust
+severity: hint
+rule:
+  all:
+    - kind: expression_statement
+    - has:
+        pattern: |
+          for $X in $ITER {
+            if $COND {
+              $FLAG = true;
+              break;
+            }
+          }
+    # Comments between the declaration and the loop are fine; an executable
+    # statement is not. `stopBy: end` crossed arbitrary statements, so a read
+    # or a reassignment of the flag between the two lines still reported, and
+    # the combinator rewrite would have dropped it.
+    - follows:
+        stopBy:
+          not:
+            any:
+              - kind: line_comment
+              - kind: block_comment
+        any:
+          - pattern: let mut $FLAG = false;
+          - pattern: "let mut $FLAG: bool = false;"
+    # Skip inline `#[cfg(test)] mod tests` (also cfg(all(test, ..)) / cfg(any(test, ..))),
+    # tolerating one extra attribute or a comment between the attribute and the mod.
+    # Deliberately does NOT match cfg(not(test)), which gates production code.
+    - not:
+        inside:
+          stopBy: end
+          kind: mod_item
+          follows:
+            any:
+              - kind: attribute_item
+                regex: "cfg\\((?:(?:all|any)\\()?\\s*test\\s*[,)]"
+              - kind: attribute_item
+                follows:
+                  kind: attribute_item
+                  regex: "cfg\\((?:(?:all|any)\\()?\\s*test\\s*[,)]"
+              - kind: line_comment
+                follows:
+                  kind: attribute_item
+                  regex: "cfg\\((?:(?:all|any)\\()?\\s*test\\s*[,)]"
+              - kind: block_comment
+                follows:
+                  kind: attribute_item
+                  regex: "cfg\\((?:(?:all|any)\\()?\\s*test\\s*[,)]"
+ignores:
+  - "**/tests/**"
+  - "**/benches/**"
+  - "**/examples/**"
+  - "vendor/**"
+  - "target/**"
+  - ".claude/worktrees/**"
+message: |
+  Manual `any` loop — use `iter.any(...)` instead.
+note: |
+  Replace:
+    fn has_positive(items: &[i32]) -> bool {
+        let mut found = false;
+        for x in items {
+            if pred(x) {
+                found = true;
+                break;
+            }
+        }
+        found
+    }
+  with:
+    fn has_positive(items: &[i32]) -> bool {
+        items.iter().any(|x| pred(x))
+    }
+  Same signature, same result for every input, and `.any()` short-circuits on
+  the first match exactly like the `break` did.
+
+  Watch the closure argument. `Iterator::any` takes `FnMut(Self::Item) -> bool`
+  — the item BY VALUE, unlike `find`, which hands you a reference. Over
+  `items.iter()` the item already IS `&i32`, so `pred(x)` is right here; over
+  an owning iterator you would need `pred(&x)`. Note also that `.any()` needs
+  an Iterator, so a `Vec` or slice has to go through `.iter()` /
+  `.into_iter()` first — the `for` loop did that implicitly.
+
+  Documented limits — only the tight shape is detected:
+    - The `if` must be the loop's only statement, and the assignment must be
+      followed by a plain `break`. A labelled `break 'outer`, a no-break
+      variant, or any extra statement in the body hides the match.
+    - The `let mut` flag declaration must be the loop's immediate predecessor
+      in the same block. Comments in between are fine; any executable
+      statement is not — reading or reassigning the flag before the loop
+      means `.any()` would drop work, so the rule stays quiet.
+    - Hint-only: clippy already catches the standard form, and the shape
+      never appeared once in a ~90k LOC scan of real code.
+  The inverse polarity is [[manual-all-loop]].

@@ -1,0 +1,97 @@
+id: hashmap-entry-grouping-loop
+language: rust
+severity: hint
+rule:
+  # A `has`-based body match, not a whole-body pattern: the key is often bound
+  # on a preceding line. `$$$HEAD` cannot be used here — a `$$$` metavariable
+  # placed directly before a metavariable-headed statement makes the pattern
+  # parse as a tree-sitter ERROR node, and it then matches only when the
+  # `$$$` binds nothing.
+  all:
+    - pattern: |
+        for $X in $ITER {
+          $$$BODY
+        }
+    - has:
+        field: body
+        has:
+          any:
+            - pattern: $MAP.entry($KEY).or_default().$PUSH($VAL);
+            - pattern: $MAP.entry($KEY).or_insert($INIT).$PUSH($VAL);
+            - pattern: $MAP.entry($KEY).or_insert_with($INIT).$PUSH($VAL);
+constraints:
+  # `or_insert_with($INIT)` covers both `Vec::new` and `|| Vec::with_capacity(n)`.
+  # Only collection-growing calls are grouping loops.
+  PUSH:
+    regex: '^(push|insert)$'
+ignores:
+  - "**/tests/**"
+  - "**/benches/**"
+  - "**/examples/**"
+  - "vendor/**"
+  - "target/**"
+  - ".claude/worktrees/**"
+message: |
+  Grouping loop spotted — `entry(k).or_default().push(v)` in a `for` is
+  already the canonical Rust idiom. Change it only if the surrounding code is
+  iterator-chained (see the note), or if the entry call eagerly builds a value
+  it then throws away.
+note: |
+  This rule REPORTS a shape; it does not prescribe a fix. The imperative
+  grouping loop is idiomatic Rust and usually the most readable form. Two
+  reasons to touch it, and one reason to leave it alone.
+
+  1. The one genuinely actionable spelling is an EAGER entry default:
+        map.entry(key).or_insert(Vec::new()).push(value);
+     `or_insert` evaluates its argument on every iteration, allocating a Vec
+     even when the key already exists, then dropping it. Fix that one:
+        map.entry(key).or_default().push(value);              // empty default
+        map.entry(key).or_insert_with(|| make(key)).push(value); // needs args
+     Same map out, one fewer allocation per occupied hit.
+
+  2. If the surrounding code is already an iterator chain, `fold` removes the
+     `let mut` and the rebinding:
+       Before:
+         use std::collections::HashMap;
+
+         fn group(items: Vec<(String, u32)>) -> HashMap<String, Vec<u32>> {
+             let mut grouped = HashMap::new();
+             for (key, value) in items {
+                 grouped.entry(key).or_default().push(value);
+             }
+             grouped
+         }
+       After:
+         use std::collections::HashMap;
+
+         fn group(items: Vec<(String, u32)>) -> HashMap<String, Vec<u32>> {
+             items.into_iter().fold(HashMap::new(), |mut grouped, (key, value)| {
+                 grouped.entry(key).or_default().push(value);
+                 grouped
+             })
+         }
+     Same signature, same map, same allocations. `.into_iter()` is not
+     optional — `Vec` is not an `Iterator`, and `items.fold(..)` fails to
+     compile (E0599). Seed the fold with an existing map when it already
+     holds entries: `items.into_iter().fold(grouped, |mut acc, it| { .. acc })`.
+
+     Or, with `itertools`:
+       use itertools::Itertools;
+       let map = items.into_iter().into_group_map_by(|item| key_of(item));
+     When you are already iterating (K, V) pairs, the key is the tuple's first
+     element and `into_group_map_by` is the wrong combinator — use
+     `pairs.into_iter().into_group_map()`.
+
+  3. Otherwise, keep the loop. Trading a three-line `for` for a `fold` whose
+     closure must thread and return the accumulator is ceremony, not safety
+     and not speed.
+
+  Set-valued grouping (`.or_default().insert(item)`) behaves the same way in
+  every case above.
+
+  Documented limits: the entry line must be a direct statement of the loop
+  body, so a grouping call nested inside an `if` is not reported. Counter
+  loops (`*map.entry(k).or_insert(0) += 1;`) are a different idiom and are
+  deliberately out of scope. Hint-only, and the message is deliberately
+  non-prescriptive: without type information the rule cannot tell an eager
+  `or_insert(Vec::new())` from a cheap `or_insert(0)`.

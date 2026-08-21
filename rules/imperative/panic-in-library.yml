@@ -1,0 +1,131 @@
+id: panic-in-library
+language: rust
+severity: warning
+rule:
+  kind: macro_invocation
+  all:
+    - has:
+        field: macro
+        regex: '^(panic|todo|unimplemented)$'
+    # Skip inline `#[cfg(test)] mod tests` (also cfg(all(test, ..)) /
+    # cfg(any(test, ..))), tolerating one extra attribute or a comment between
+    # the attribute and the mod. Deliberately does NOT match cfg(not(test)),
+    # which gates production code.
+    - not:
+        inside:
+          stopBy: end
+          kind: mod_item
+          follows:
+            any:
+              - kind: attribute_item
+                regex: "cfg\\((?:(?:all|any)\\()?\\s*test\\s*[,)]"
+              - kind: attribute_item
+                follows:
+                  kind: attribute_item
+                  regex: "cfg\\((?:(?:all|any)\\()?\\s*test\\s*[,)]"
+              - kind: line_comment
+                follows:
+                  kind: attribute_item
+                  regex: "cfg\\((?:(?:all|any)\\()?\\s*test\\s*[,)]"
+              - kind: block_comment
+                follows:
+                  kind: attribute_item
+                  regex: "cfg\\((?:(?:all|any)\\()?\\s*test\\s*[,)]"
+    # Skip `#[test]` / `#[tokio::test]` / `#[rstest]` / `#[proptest]` functions,
+    # tolerating one extra attribute (`#[should_panic]`) or a comment between
+    # the test attribute and the fn.
+    - not:
+        inside:
+          stopBy: end
+          kind: function_item
+          follows:
+            any:
+              - kind: attribute_item
+                regex: '\b(test|tokio::test|rstest|proptest)\b'
+              - kind: attribute_item
+                follows:
+                  kind: attribute_item
+                  regex: '\b(test|tokio::test|rstest|proptest)\b'
+              - kind: line_comment
+                follows:
+                  kind: attribute_item
+                  regex: '\b(test|tokio::test|rstest|proptest)\b'
+              - kind: block_comment
+                follows:
+                  kind: attribute_item
+                  regex: '\b(test|tokio::test|rstest|proptest)\b'
+    - not:
+        inside:
+          stopBy: end
+          kind: function_item
+          has:
+            field: name
+            regex: '^main$'
+ignores:
+  - "**/tests/**"
+  - "**/benches/**"
+  - "**/examples/**"
+  - "**/build.rs"
+  - "**/test_utils.rs"
+  - "vendor/**"
+  - ".claude/worktrees/**"
+  - "target/**"
+message: |
+  Explicit `panic!` / `todo!` / `unimplemented!` in library code. This is the
+  same defect `unwrap-in-prod` blocks, just written out longhand: the process
+  aborts and the caller never gets a chance to recover, log context, or return
+  a useful status. Return an error instead.
+note: |
+  `unreachable!()` is deliberately NOT flagged — it documents a state the type
+  system cannot express, which is a different claim from "not handled yet".
+
+  BEFORE (a corrupt archive kills the whole CLI):
+    pub fn install_deb(name: &str) {
+        let expected = read_hash(name);
+        if hash(name) != expected {
+            panic!("check sha256 failed");
+        }
+        let parts: Vec<&str> = name.split('.').collect();
+        let dir = if parts.len() >= 2 {
+            parts[0].to_string()
+        } else {
+            panic!("filename error, standard files should end with aoit");
+        };
+        unpack(name, &dir);
+    }
+
+  AFTER (identical happy path; failures become values the caller can report):
+    #[derive(Debug, thiserror::Error)]
+    pub enum InstallError {
+        #[error("sha256 mismatch for {0}")]
+        HashMismatch(String),
+        #[error("{0} is not an .aoit archive")]
+        BadFilename(String),
+    }
+
+    pub fn install_deb(name: &str) -> Result<(), InstallError> {
+        let expected = read_hash(name);
+        if hash(name) != expected {
+            return Err(InstallError::HashMismatch(name.to_string()));
+        }
+        let dir = name
+            .split_once('.')
+            .map(|(stem, _)| stem.to_string())
+            .ok_or_else(|| InstallError::BadFilename(name.to_string()))?;
+        unpack(name, &dir);
+        Ok(())
+    }
+  Every input that installed before still installs, unpacking the same archive
+  into the same directory (`split_once('.')` yields the same stem the
+  `split('.').collect()` / `parts[0]` pair did). The return type changes from
+  `()` to `Result<(), InstallError>` — that IS the change being asked for: the
+  two failure cases stop aborting the process and become values, so `main`
+  picks the exit code and prints a diagnostic instead of dumping a backtrace.
+
+  Documented limits: the `#[cfg(test)]`-module and `#[test]`-function
+  exclusions each tolerate ONE comment or extra attribute (`#[should_panic]`)
+  between the attribute and the item; two or more defeat the exclusion and the
+  rule fires on a test-only `panic!`. Silence those with
+  `// ast-grep-ignore: panic-in-library`. `assert!` / `assert_eq!` are not
+  matched even though they panic — they state an invariant rather than an
+  unfinished path — and `.unwrap()` is [[unwrap-in-prod]]'s job.

@@ -1,0 +1,105 @@
+id: silent-filter-map-ok
+language: rust
+severity: warning
+rule:
+  all:
+    # The shipped `|$X| $X.ok()` pattern unified the closure parameter with the
+    # receiver, so it only fired when the iterator item was already a Result.
+    # `|s| s.parse().ok()` — the common case — was invisible.
+    - any:
+        - pattern: $EXPR.filter_map(Result::ok)
+        - pattern: $EXPR.filter_map($$$PATH::Result::ok)
+        - pattern: $EXPR.filter_map(|$X| $INNER.ok())
+        - pattern: $EXPR.filter_map(|$X| { $INNER.ok() })
+        - pattern: $EXPR.flat_map(|$X| $INNER.ok())
+        - pattern: $EXPR.flat_map(|$X| { $INNER.ok() })
+    # Skip test code: `#[cfg(test)] mod|fn|impl`, `#[cfg(all(test, ..))]`,
+    # `#[cfg(any(test, ..))]`, `#[test]`, `#[tokio::test]` — tolerating extra
+    # attributes and comments between the attribute and the item. Copied from
+    # unwrap-in-prod; the narrower mod-only version left `#[test] fn` and
+    # `#[tokio::test] async fn` bodies under the rule.
+    # Deliberately does NOT match `cfg(not(test))`, which gates production code.
+    - not:
+        inside:
+          stopBy: end
+          any:
+            - kind: mod_item
+            - kind: function_item
+            - kind: impl_item
+          follows:
+            stopBy:
+              not:
+                any:
+                  - kind: attribute_item
+                  - kind: line_comment
+                  - kind: block_comment
+            kind: attribute_item
+            regex: "(cfg\\(\\s*test\\b|cfg\\((all|any)\\(\\s*test\\b|,\\s*test\\b|^#\\[\\w*:*\\w*test\\])"
+constraints:
+  # `read_dir(..)?.filter_map(|e| e.ok())` is the std-documented directory
+  # walk: an unreadable entry mid-iteration is genuinely skippable.
+  EXPR:
+    not:
+      regex: "read_dir|WalkDir"
+  # An error that was logged on the way past is not silent — but only when the
+  # logging sits on the Result being dropped. A blanket `has: $A.inspect_err(..)`
+  # over the whole chain was tried and removed: it silenced
+  # `iter.map(|r| r.inspect_err(..)).filter_map(|r| r.ok())`, where the
+  # `filter_map` still drops a different, unlogged Result.
+  INNER:
+    not:
+      any:
+        - pattern: $A.inspect_err($$$IA)
+        - has:
+            stopBy: end
+            pattern: $A.inspect_err($$$IA)
+ignores:
+  - "**/tests/**"
+  - "**/benches/**"
+  - "**/examples/**"
+  - "**/test_utils.rs"
+  - "vendor/**"
+  - "target/**"
+  - ".claude/worktrees/**"
+message: |
+  Silent error filtering — every Err is dropped from the iterator with no trace.
+note: |
+  Replace:
+    fn parse_all(raw: &[String]) -> Vec<i32> {
+        raw.iter().filter_map(|r| r.parse().ok()).collect()
+    }
+  with:
+    fn parse_all(raw: &[String]) -> Vec<i32> {
+        raw.iter()
+            .filter_map(|r| r.parse().inspect_err(|e| eprintln!("skipped row: {e}")).ok())
+            .collect()
+    }
+  Same signature and same returned Vec for every input. The AFTER deliberately
+  adds logging on the rejected rows; that is the point of the rule. It is not
+  a behavior-preserving refactor — bad rows leave a trace instead of vanishing.
+  (Use `tracing::warn!` in place of `eprintln!` wherever tracing is already
+  wired up.)
+
+  Two other endings, depending on what a bad row means:
+    // fail the whole batch on the first bad row
+    let rows: Vec<i32> = raw.iter().map(|r| r.parse()).collect::<Result<_, _>>()?;
+    // keep both halves
+    let (rows, errs): (Vec<_>, Vec<_>) = raw.iter().map(|r| r.parse()).partition(Result::is_ok);
+  Deliberate drops are fine — say so in a comment so the next reader knows it
+  was a decision rather than an oversight.
+
+  Documented limits:
+    - `.inspect_err(..)` suppresses the warning only when it sits on the
+      Result that is being dropped — inside the closure, upstream of the
+      `.ok()`. An `inspect_err` elsewhere in the chain
+      (`iter.map(|r| r.inspect_err(..)).filter_map(|r| r.ok())`) no longer
+      silences it, because the dropped Result there is a different one.
+      `.map_err(..)` never suppresses it: converting an error before dropping
+      it is still dropping it.
+    - Receiver chains mentioning `read_dir` or `WalkDir` are exempt by
+      constraint; that idiom comes straight from the std docs.
+    - Test code is skipped in all the usual spellings: `#[cfg(test)]` on a
+      mod, fn or impl (including `cfg(all(test, ..))` / `cfg(any(test, ..))`),
+      plus `#[test]` and `#[tokio::test]` functions.
+    - Severity stays `warning`, not `hint`: every match here silently discards
+      an error, which is a defect shape rather than a style preference.

@@ -1,0 +1,142 @@
+id: is-some-then-unwrap
+language: rust
+severity: warning
+rule:
+  all:
+    # Only the bare tests are reported. `if opt.is_some() && x` cannot become
+    # `if let Some(v) = opt` on its own — `x` has to stay nested or turn into a
+    # let-chain — and the note has no exact rewrite for it, so the conjunction
+    # variants were removed rather than advise a rewrite that changes the
+    # program.
+    - any:
+        - pattern: |
+            if $OPT.is_some() {
+              $$$
+            }
+        - pattern: |
+            if !$OPT.is_none() {
+              $$$
+            }
+    # Only the THEN branch counts: an unwrap in the `else` arm is a different
+    # (and usually legitimate) shape that `if let Some` does not fix.
+    # `.clone().unwrap()` is absent on purpose: it leaves the original usable,
+    # which `if let Some(v) = opt` does not, and `if let Some(v) = opt.clone()`
+    # clones on the None path too. `.take().unwrap()` stays — it has an exact
+    # rewrite, `if let Some(v) = opt.take()`.
+    - has:
+        field: consequence
+        has:
+          stopBy: end
+          any:
+            - pattern: $OPT.unwrap()
+            - pattern: $OPT.expect($$$)
+            - pattern: $OPT.as_ref().unwrap()
+            - pattern: $OPT.as_mut().unwrap()
+            - pattern: $OPT.take().unwrap()
+            - pattern: $OPT.as_ref().expect($$$)
+    # Rebinding or reassigning the receiver inside the branch means the
+    # `unwrap()` no longer inspects the value `is_some()` tested. `.take()` is
+    # exempt from this — it is matched above with its own rewrite.
+    - not:
+        has:
+          field: consequence
+          has:
+            stopBy: end
+            any:
+              - pattern: $OPT = $NEW
+              - pattern: let $OPT = $NEW;
+              - pattern: "let mut $OPT = $NEW;"
+              - pattern: "let $OPT: $NT = $NEW;"
+    # Skip inline `#[cfg(test)] mod tests` (also cfg(all(test, ..)) / cfg(any(test, ..))),
+    # tolerating one extra attribute or a comment between the attribute and the mod.
+    # Deliberately does NOT match cfg(not(test)), which gates production code.
+    - not:
+        inside:
+          stopBy: end
+          kind: mod_item
+          follows:
+            any:
+              - kind: attribute_item
+                regex: "cfg\\((?:(?:all|any)\\()?\\s*test\\s*[,)]"
+              - kind: attribute_item
+                follows:
+                  kind: attribute_item
+                  regex: "cfg\\((?:(?:all|any)\\()?\\s*test\\s*[,)]"
+              - kind: line_comment
+                follows:
+                  kind: attribute_item
+                  regex: "cfg\\((?:(?:all|any)\\()?\\s*test\\s*[,)]"
+              - kind: block_comment
+                follows:
+                  kind: attribute_item
+                  regex: "cfg\\((?:(?:all|any)\\()?\\s*test\\s*[,)]"
+constraints:
+  # The receiver must be a plain binding. `if make().is_some() {
+  # make().unwrap() }` calls the producer twice; binding once is a behavior
+  # change, not a refactor, so it is out of scope.
+  OPT:
+    kind: identifier
+ignores:
+  - "**/tests/**"
+  - "**/benches/**"
+  - "**/examples/**"
+  - "vendor/**"
+  - "target/**"
+  - ".claude/worktrees/**"
+message: |
+  `if x.is_some()` + `x.unwrap()`/`x.expect()` — use `if let Some(v) = x` to bind once.
+note: |
+  Replace:
+    fn doubled(value: Option<u32>) -> Option<u32> {
+        if value.is_some() {
+            Some(value.unwrap().saturating_mul(2))
+        } else {
+            None
+        }
+    }
+  with:
+    fn doubled(value: Option<u32>) -> Option<u32> {
+        if let Some(value) = value {
+            Some(value.saturating_mul(2))
+        } else {
+            None
+        }
+    }
+  Same signature, same return value for every input, no side effects either
+  way. The only change is that the value is bound once instead of tested and
+  then re-unwrapped, which deletes the panic site.
+
+  The AFTER will in turn draw an if-let-some-else hint pointing at
+  `map_or_else`. That is the next step of the same cleanup, not a
+  contradiction — bind once first, then decide whether a combinator reads
+  better.
+
+  Ownership: both forms move `opt` on the Some path — `unwrap()` takes `self`
+  by value — so the rewrite costs you nothing the original kept. If the
+  original borrowed instead (`opt.as_ref().unwrap()`) and you still need `opt`
+  afterwards, keep borrowing: `if let Some(v) = opt.as_ref()` (or `&opt`)
+  binds `v: &T` and leaves `opt` intact. The `else` arm of an `if let` is not
+  dead either — `opt` is still usable there.
+
+  The `take()` form rewrites the same way: `if let Some(v) = opt.take()`.
+  Same shape for `Result`: see [[is-ok-then-unwrap]].
+
+  Documented limits:
+    - The receiver must be a plain identifier. `if make().is_some() {
+      make().unwrap() }` calls the producer twice; collapsing that to one call
+      changes behavior, so it is not reported.
+    - A branch that reassigns or shadows the receiver is skipped — the
+      `unwrap()` there inspects a different value than `is_some()` tested.
+      `.take()` is the one exception, and it has its own exact rewrite above.
+    - Only `if opt.is_some()` and `if !opt.is_none()` are recognised.
+      Conjunctions (`if opt.is_some() && x`) were removed: `if let Some(v) =
+      opt` alone drops `x`, and the correct rewrite is either a nested `if` or
+      a let-chain, which this rule cannot pick for you.
+    - `.clone().unwrap()` is not reported. It leaves the original usable and
+      `if let Some(v) = opt` does not; `if let Some(v) = opt.clone()` clones
+      on the None path too. Neither direction is a straight refactor.
+    - An unwrap inside a macro argument (`println!("{}", opt.unwrap())`) is
+      invisible: tree-sitter parses macro bodies as unparsed token trees.
+    - An unwrap in the `else` branch is intentionally not reported.
+    - clippy::unnecessary_unwrap is default-on and runs earlier in the
+      pre-commit hook, so it usually fires first; treat this as a backstop.

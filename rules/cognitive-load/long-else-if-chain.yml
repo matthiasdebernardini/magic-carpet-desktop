@@ -1,0 +1,95 @@
+id: long-else-if-chain
+language: rust
+severity: hint
+rule:
+  all:
+    # Four rungs: `if` + three `else if`. Three rungs read fine and are silent.
+    - kind: if_expression
+    - has:
+        field: alternative
+        kind: else_clause
+        has:
+          kind: if_expression
+          has:
+            field: alternative
+            kind: else_clause
+            has:
+              kind: if_expression
+              has:
+                field: alternative
+                kind: else_clause
+                has:
+                  kind: if_expression
+    # Report the head of the ladder only. Every `else if` is an if_expression
+    # whose immediate parent is the else_clause, so this one clause turns a
+    # 6-rung ladder into a single finding.
+    - not:
+        inside:
+          kind: else_clause
+    # Inline unit tests are not production reading load.
+    - not:
+        inside:
+          stopBy: end
+          kind: mod_item
+          follows:
+            stopBy:
+              not:
+                kind: attribute_item
+            kind: attribute_item
+            regex: "cfg\\(test\\)"
+ignores:
+  - "**/tests/**"
+  - "**/benches/**"
+  - "**/examples/**"
+  - "vendor/**"
+  - "target/**"
+  - ".claude/worktrees/**"
+  - "**/generated/**"
+  - "**/*.pb.rs"
+message: >-
+  An else-if ladder has 4+ conditions, so the reader has to carry every failed
+  condition forward to understand the last rung. Consider a match, a lookup
+  table, or named predicates when they make the cases easier to scan.
+note: |
+  BEFORE (4 conditions; the reader must remember "not Vip, not Domestic, not
+  Partner" to know what the `Expedited` rung means):
+    fn fee(tier: Tier) -> u8 {
+        if tier == Tier::Vip {
+            0
+        } else if tier == Tier::Domestic {
+            2
+        } else if tier == Tier::Partner {
+            3
+        } else if tier == Tier::Expedited {
+            8
+        } else {
+            5
+        }
+    }
+
+  AFTER (same variant-to-fee mapping, evaluated the same way; each arm now
+  stands on its own, and the compiler can check the match is exhaustive if you
+  drop the wildcard):
+    fn fee(tier: Tier) -> u8 {
+        match tier {
+            Tier::Vip => 0,
+            Tier::Domestic => 2,
+            Tier::Partner => 3,
+            Tier::Expedited => 8,
+            _ => 5,
+        }
+    }
+
+  A ladder is NOT always wrong. `match` only replaces it cleanly when the rungs
+  test the same subject. Rungs testing unrelated things
+  (`if a.is_empty() { .. } else if b > limit { .. }`) stay as a ladder — name
+  the conditions instead, so each rung reads as one predicate.
+
+  Documented limits (deliberate, not bugs):
+    - Threshold is 4 rungs. A 3-rung ladder is silent.
+    - Only the head of a ladder is reported, so a 6-rung chain is one finding.
+    - Sequential guard clauses (`if .. { return }` four times in a row) are not a
+      ladder and are not reported — they each leave the scope.
+    - `else if let` ladders count the same as boolean ones.
+    - `#[cfg(test)] mod ...` is skipped in any attribute order, but only when the
+      `#[cfg(test)]` sits in the attribute run directly above the `mod`.

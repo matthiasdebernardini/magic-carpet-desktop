@@ -1,0 +1,90 @@
+id: too-many-fn-params
+language: rust
+severity: off
+rule:
+  kind: function_item
+  has:
+    field: parameters
+    kind: parameters
+    has:
+      kind: parameter
+      nthChild:
+        position: 7
+        ofRule:
+          kind: parameter
+ignores:
+  - "**/tests/**"
+  - "**/benches/**"
+  - "**/examples/**"
+  - "vendor/**"
+  - ".claude/worktrees/**"
+  - "target/**"
+  - "**/*.pb.rs"
+  - "**/generated/**"
+message: This function takes 7+ parameters (self does not count). The caller has to hold every argument's position and meaning in working memory, and any two same-typed neighbours can be swapped without the compiler noticing. Group the ones that travel together into a named parameter struct.
+note: |
+  severity: off — REVIEW TRIGGER, not a CI gate. Run it explicitly:
+    sg scan --error=too-many-fn-params
+  This exists ALONGSIDE `clippy::too_many_arguments` (which fires at 8+ and is
+  blocking under `-D warnings`) for two reasons: it starts one argument earlier,
+  and ast-grep does not honour `#[allow(...)]`, so a function that was silenced
+  rather than fixed still shows up for a human or an AI review agent.
+
+  Generous threshold, not a hard cap: a builder's `with_*` chain or an FFI shim
+  can legitimately be wide. Split only when the arguments form coherent clusters.
+
+  BEFORE (14 positional arguments; `user_id` and `session_id` are both Uuid):
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_agent_streaming(
+        pool: PgPool,
+        user_id: Uuid,
+        session_id: Uuid,
+        prompt: String,
+        images: Vec<Image>,
+        model: &str,
+        max_tokens: u32,
+        temperature: f32,
+        tools: Vec<Tool>,
+        cost_sink: CostSink,
+        tx: Sender<Event>,
+        timezone: Tz,
+        entitlement: Tier,
+        trace_id: String,
+    ) -> Result<Summary, Error> { /* body unchanged */ }
+
+  AFTER (same values, same types, same body; mis-ordering is now a type error):
+    pub struct AgentRequest {
+        pub prompt: String,
+        pub images: Vec<Image>,
+        pub timezone: Tz,
+    }
+    pub struct ModelParams<'a> {
+        pub model: &'a str,
+        pub max_tokens: u32,
+        pub temperature: f32,
+        pub tools: Vec<Tool>,
+    }
+    pub struct SessionCtx {
+        pub pool: PgPool,
+        pub user_id: Uuid,
+        pub session_id: Uuid,
+        pub entitlement: Tier,
+        pub trace_id: String,
+    }
+
+    pub async fn run_agent_streaming(
+        ctx: SessionCtx,
+        req: AgentRequest,
+        params: ModelParams<'_>,
+        cost_sink: CostSink,
+        tx: Sender<Event>,
+    ) -> Result<Summary, Error> { /* body unchanged */ }
+  Pure regrouping: every value still reaches the same code with the same type
+  (`model` keeps its borrow through the struct's lifetime), and the struct
+  literals at the call site name each argument instead of relying on position.
+
+  Documented limits: `self` is a distinct tree-sitter kind (`self_parameter`,
+  not `parameter`), so methods correctly get `self` for free — a method fires
+  at 7 non-self parameters. The count is syntactic, so a function taking one
+  7-field struct reads as 1 parameter here even though the caller still has to
+  fill 7 slots; that is the intended trade, since the slots are named.

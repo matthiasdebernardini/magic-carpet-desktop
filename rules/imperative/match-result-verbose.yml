@@ -1,0 +1,143 @@
+id: match-result-verbose
+language: rust
+# Hint, not warning: 66 corpus hits and 44 private-scan hits, dominated by
+# panic-recovery and contextual-error code where the explicit match reads
+# better than putting the error closure first.
+severity: hint
+# Matched relationally rather than by literal token layout. The comma-less
+# trick that works for match-option-verbose does NOT work here (`$OK_BODY
+# Err($E)` parses as a binary expression), and the comma-ful patterns missed
+# rustfmt's block-bodied arms, Err-first orderings, and every arm list without
+# a trailing comma on the last arm.
+rule:
+  all:
+    - kind: match_expression
+    - has:
+        field: body
+        kind: match_block
+        all:
+          - has:
+              kind: match_arm
+              has: { field: pattern, kind: match_pattern, regex: "^Ok\\b" }
+          - has:
+              kind: match_arm
+              has: { field: pattern, kind: match_pattern, regex: "^(Err\\b|_$)" }
+          # exactly two arms — a third arm is doing something no combinator does
+          - not: { has: { kind: match_arm, nthChild: 3 } }
+          # a guarded arm is a filter, not a map
+          - not:
+              has:
+                kind: match_arm
+                has:
+                  field: pattern
+                  kind: match_pattern
+                  has: { field: condition, pattern: $GUARD }
+          # both arms building a struct literal is the wire-response shape
+          # (`Ok(v) => Resp { .. }, Err(e) => Resp { .. }`). `map_or_else` is
+          # legal there but reads worse, so leave it alone.
+          - not:
+              all:
+                - has:
+                    kind: match_arm
+                    all:
+                      - has: { field: pattern, kind: match_pattern, regex: "^Ok\\b" }
+                      - has: { field: value, kind: struct_expression }
+                - has:
+                    kind: match_arm
+                    all:
+                      - has: { field: pattern, kind: match_pattern, regex: "^(Err\\b|_$)" }
+                      - has: { field: value, kind: struct_expression }
+    # A match inside a loop whose arm pushes belongs to match-ok-push-loop;
+    # without this both rules fire on the same line with different advice.
+    - not:
+        all:
+          - inside: { kind: for_expression, stopBy: end }
+          - has: { stopBy: end, pattern: $PUSH_VEC.push($PUSHED) }
+    # An arm whose body is a multi-statement block is doing work, not
+    # producing a value; `map_or_else(|e| { .. }, |v| { .. })` is legal but
+    # reads worse than the `match`. Single-statement and empty blocks stay.
+    - not:
+        has:
+          field: body
+          has:
+            kind: match_arm
+            has:
+              field: value
+              kind: block
+              has: { pattern: $STMT2, nthChild: 2 }
+    # No combinator can express these, so the warning would be unfixable.
+    # Scoped to the arms: `?`/`.await` in the SCRUTINEE is fine
+    # (`load()?.map_or(..)`, `fetch().await.map_or(..)` both work).
+    - not:
+        has:
+          field: body
+          has:
+            kind: match_arm
+            has:
+              stopBy: end
+              any:
+                - { kind: try_expression }
+                - { kind: await_expression }
+                - { kind: break_expression }
+                - { kind: continue_expression }
+                - { kind: return_expression }
+ignores:
+  - "**/tests/**"
+  - "**/benches/**"
+  - "**/examples/**"
+  - "vendor/**"
+  - "target/**"
+  - ".claude/worktrees/**"
+message: |
+  Verbose match on Result — consider Result combinators.
+note: |
+  Replace:
+    fn score(result: Result<u32, u32>) -> u32 {
+        match result {
+            Ok(value) => value.saturating_mul(2),
+            Err(error) => error.saturating_add(100),
+        }
+    }
+  with:
+    fn score(result: Result<u32, u32>) -> u32 {
+        result.map_or_else(
+            |error| error.saturating_add(100),
+            |value| value.saturating_mul(2),
+        )
+    }
+  Same signature, same u32 for every input — only the spelling changes. Note
+  the argument order: `map_or_else` takes the ERROR closure first.
+
+  Reach for the LAZY forms by default:
+    res.map_or_else(|e| ..., |v| ...)   — both arms use their binding
+    res.unwrap_or_else(|e| ...)         — Ok arm is just `v`
+    res.ok()                            — Err arm produces None
+    res?                                — Err arm returns the error unchanged
+  The eager forms are safe only when the fallback is a literal or an already
+  materialised value:
+    res.map_or(0, |v| ...)              — fallback is a total value
+    res.unwrap_or(0)                    — same, Ok arm is just `v`
+  "Both arms are pure" is NOT enough to justify the eager form. The fallback
+  in `res.map_or(expensive(), |v| ..)` runs on the Ok path too, and a pure
+  fallback can still panic or cost real time. clippy::or_fun_call and
+  clippy::map_unwrap_or cover parts of this.
+
+  When the Ok arm is `{}` and only the Err arm does work, write
+  `if let Err(e) = res { ... }`.
+
+  Documented limits:
+    - Arms whose body is a multi-statement block are not reported. Those arms
+      are running side effects, and the note's old promise to "keep the match
+      when an arm has side effects" is now enforced rather than just stated.
+      Single-statement blocks and `{}` are still reported.
+    - Arms containing `?`, `.await`, `break`, `continue`, or `return` are not
+      reported: no combinator closure can carry those out of the match. The
+      same constructs in the scrutinee are fine and still reported.
+    - Guarded arms and matches with three or more arms are not reported.
+    - Matches whose two arms both build a struct literal are not reported.
+      That is the wire-response shape, where `map_or_else` puts the error
+      closure first and reads worse than the `match` it replaces.
+    - A match inside a `for` loop whose arm pushes onto a Vec is left to
+      match-ok-push-loop, so one loop does not collect two warnings with
+      two different rewrites.
+

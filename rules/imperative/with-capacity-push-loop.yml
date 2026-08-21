@@ -1,0 +1,128 @@
+id: with-capacity-push-loop
+language: rust
+# Hint, not warning: the rewrite is a spelling change whose allocation count
+# and resulting Vec capacity are not contractual. `collect()` reads
+# `size_hint()`, which is exact for slices and `Vec` but is only a hint in
+# general — `FromIterator` promises the elements, not the capacity.
+severity: hint
+rule:
+  kind: expression_statement
+  all:
+    - has:
+        any:
+          - pattern: "for $X in $ITER { $V.push($EXPR); }"
+          - pattern: "for $X in $ITER { $V.push($EXPR) }"
+    # `?` needs collect::<Result<Vec<_>, _>>() and `.await` needs a Stream, so
+    # the map().collect() advice below would not compile for either.
+    - not:
+        has:
+          stopBy: end
+          any:
+            - kind: try_expression
+            - kind: await_expression
+    # A type annotation, a turbofish, or a comment between the let and the loop
+    # all defeat a plain `follows`, and those are the common real-world spellings.
+    #
+    # The capacity must be `$SOURCE.len()` and the loop must iterate something
+    # that mentions `$SOURCE` (see the ITER constraint). An unrelated capacity
+    # — `Vec::with_capacity(cap)`, `Vec::with_capacity(64)` — is a deliberate
+    # sizing decision that `collect()` does not reproduce, so the "same single
+    # allocation" claim in the note would be false there.
+    - follows:
+        stopBy:
+          not:
+            any:
+              - kind: line_comment
+              - kind: block_comment
+        any:
+          - pattern: let mut $V = Vec::with_capacity($SOURCE.len());
+          - pattern: "let mut $V: $T = Vec::with_capacity($SOURCE.len());"
+          - pattern: "let mut $V = Vec::<$T>::with_capacity($SOURCE.len());"
+          - pattern: "let mut $V: $T = Vec::<$T2>::with_capacity($SOURCE.len());"
+    - not:
+        inside:
+          stopBy: end
+          any:
+            - kind: mod_item
+            - kind: function_item
+            - kind: impl_item
+          follows:
+            stopBy:
+              not:
+                any:
+                  - kind: attribute_item
+                  - kind: line_comment
+                  - kind: block_comment
+            kind: attribute_item
+            regex: "(cfg\\(\\s*test\\b|cfg\\((all|any)\\(\\s*test\\b|,\\s*test\\b|^#\\[\\w*:*\\w*test\\])"
+constraints:
+  # The loop has to walk the same thing the capacity was measured from —
+  # `for r in rows`, `for r in &rows`, `for r in rows.iter()` all qualify.
+  ITER:
+    any:
+      - pattern: $SOURCE
+      - has:
+          pattern: $SOURCE
+          stopBy: end
+  # `v.push(v.len())` cannot become `.map(..).collect()`: the closure would
+  # read the Vec that `collect` is building.
+  EXPR:
+    not:
+      any:
+        - pattern: $V
+        - has:
+            pattern: $V
+            stopBy: end
+ignores:
+  - "**/tests/**"
+  - "**/benches/**"
+  - "**/examples/**"
+  - "**/test_utils.rs"
+  - "vendor/**"
+  - "target/**"
+  - ".claude/worktrees/**"
+message: |
+  `Vec::with_capacity(src.len())` + push-loop over `src` — `.map(...).collect()`
+  says the same thing in one line. `collect()` pre-allocates from `size_hint()`,
+  which is exact for slices and `Vec`, so the sizing you wired by hand is
+  reproduced here. Capacity is not a `FromIterator` guarantee in general — see
+  the note before relying on it.
+note: |
+  Before:
+    fn names(rows: &[Row]) -> Vec<String> {
+        let mut v = Vec::with_capacity(rows.len());
+        for r in rows {
+            v.push(r.name());
+        }
+        v
+    }
+  After — same signature, same Vec in the same order:
+    fn names(rows: &[Row]) -> Vec<String> {
+        rows.iter().map(|r| r.name()).collect()
+    }
+  Match whatever the `for` loop did so ownership is unchanged: `.iter()` if it
+  borrowed, `.into_iter()` if it consumed.
+
+  The elements are identical. Allocation count and final capacity are NOT
+  contractual: `collect()` pre-allocates from `size_hint()`, which is exact
+  for slices, `Vec`, and any other `ExactSizeIterator`, but `FromIterator`
+  promises nothing about capacity and a filtering adapter in the chain would
+  reduce the hint to a lower bound. If a caller reads `v.capacity()` or you
+  are counting allocations in a benchmark, keep the explicit sizing.
+
+  Documented limits:
+  - Only the paired shape is reported: `Vec::with_capacity(src.len())`
+    followed by a loop over something mentioning `src`. An unrelated capacity
+    (`Vec::with_capacity(cap)`, `Vec::with_capacity(64)`) is a deliberate
+    sizing decision that `collect()` will not reproduce, so it is skipped.
+  - A loop body that uses `?` or `.await` is deliberately not reported: those
+    need `collect::<Result<Vec<_>, _>>()` or a `Stream`, not a plain `map`.
+  - A push that reads the Vec being built (`v.push(v.len())`) is skipped: the
+    closure cannot borrow the collection `collect()` is filling.
+  - The body must be exactly the one push. A comment inside the loop body, or
+    a second statement, silences the rule — patterns match block contents
+    structurally.
+  - map-collect-loop steps aside for every `Vec::with_capacity(..)`
+    predecessor, in all four declaration spellings and across comments, so a
+    pre-sized push loop never collects two diagnostics with two different
+    messages.

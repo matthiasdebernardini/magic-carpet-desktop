@@ -1,0 +1,87 @@
+id: if-let-ok-push-loop
+language: rust
+severity: warning
+rule:
+  all:
+    # `$VEC.push($Y)` back-references the bound payload. Pushing a transform of
+    # it (`out.push(format!("{x}-{y}"))`) needs a different rewrite, and a
+    # nested pattern (`Ok(Some(y))`) needs `.ok().flatten()`, so neither fires.
+    - pattern: |
+        for $X in $ITER {
+          if let Ok($Y) = $EXPR {
+            $VEC.push($Y);
+          }
+        }
+    # ast-grep matches an else-less `if` pattern against an if WITH an else, so
+    # the else arm has to be excluded explicitly. `kind: else_clause` also
+    # covers `else if` chains, which a `} else { $$$ }` pattern would miss.
+    - not:
+        has:
+          kind: else_clause
+          stopBy: end
+constraints:
+  # A scrutinee that reads the destination (`out.pop().ok_or(())`) cannot move
+  # into the `filter_map` closure: `extend` already holds `out` mutably
+  # borrowed while the iterator runs (E0502).
+  EXPR:
+    not:
+      any:
+        - pattern: $VEC
+        - has:
+            pattern: $VEC
+            stopBy: end
+ignores:
+  - "**/tests/**"
+  - "**/benches/**"
+  - "**/examples/**"
+  - "vendor/**"
+  - "target/**"
+  - ".claude/worktrees/**"
+message: |
+  Conditional-push loop on Result — use `.filter_map(|x| f(x).ok())`.
+note: |
+  Replace:
+    fn parse(x: i32) -> Result<i32, ()> {
+        if x > 0 { Ok(x * 2) } else { Err(()) }
+    }
+
+    fn doubled(items: Vec<i32>) -> Vec<i32> {
+        let mut out = Vec::new();
+        for x in items {
+            if let Ok(y) = parse(x) {
+                out.push(y);
+            }
+        }
+        out
+    }
+  with:
+    fn doubled(items: Vec<i32>) -> Vec<i32> {
+        items.into_iter().filter_map(|x| parse(x).ok()).collect()
+    }
+  `.into_iter()` is not optional when the source is a collection — `Vec` is
+  not an `Iterator`, and `items.filter_map(..)` fails to compile (E0599).
+
+  When `out` already exists and must keep what it holds:
+    out.extend(items.into_iter().filter_map(|x| parse(x).ok()));
+
+  Errors are silently dropped — if that matters, log them first:
+    .filter_map(|x| parse(x).inspect_err(|e| warn!(%e)).ok())
+  (`Result::inspect_err` needs Rust 1.76+; the template pins `stable`.)
+  Expect silent-filter-map-ok to report the plain rewrite — correctly, because
+  the loop it replaced was already dropping errors silently. The
+  `.inspect_err(..)` form above is what clears both rules.
+
+  When you push a transform of the payload rather than the payload itself:
+    out.extend(items.into_iter().filter_map(|x| parse(x).ok().map(|y| g(y))));
+  When the pattern is nested (`Ok(Some(y))`), `.ok()` alone yields
+  `Option<Option<_>>` — you want `.ok().flatten()`.
+
+  Documented limits: the rule stays quiet when the `if let` has an `else` arm
+  (the `.filter_map()` rewrite would drop that work — keep the loop, or split
+  with `.partition_result()`), when the push is not the bound payload itself,
+  when the `if` body holds any statement besides the push, and when the
+  scrutinee reads the destination vec (`out.pop().ok_or(())`) — `extend`
+  holds `out` mutably borrowed while the iterator runs, so the closure cannot
+  borrow it again (E0502). Severity stays `warning`, not `hint`: the matched
+  loop discards every Err without a trace.
+  Sibling: [[if-let-some-push-loop]].

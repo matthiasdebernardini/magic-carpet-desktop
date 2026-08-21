@@ -1,0 +1,115 @@
+id: match-option-verbose
+language: rust
+# Hint, not warning: an explicit two-arm Option match is often clearer than a
+# combinator, and the rule produced 79 hits on a maintained-crate corpus plus
+# 75 on a ~90k LOC private scan with no clear defect behind them.
+severity: hint
+rule:
+  all:
+    # Written without the trailing arm commas on purpose: the comma-less
+    # pattern matches BOTH spellings, including rustfmt's block-bodied arms
+    # (`Some(x) => { .. }` with no comma), which the comma-ful patterns missed.
+    - any:
+        - pattern: 'match $OPT { Some($X) => $SOME_BODY None => $NONE_BODY }'
+        - pattern: 'match $OPT { None => $NONE_BODY Some($X) => $SOME_BODY }'
+        - pattern: 'match $OPT { Some($X) => $SOME_BODY _ => $NONE_BODY }'
+    # A match inside a loop whose arm pushes belongs to match-some-push-loop;
+    # without this both rules fire on the same line with different advice.
+    - not:
+        all:
+          - inside: { kind: for_expression, stopBy: end }
+          - has: { stopBy: end, pattern: $PUSH_VEC.push($PUSHED) }
+    # An arm whose body is a multi-statement block is doing work, not
+    # producing a value; `map_or_else(|| { .. }, |x| { .. })` is legal but
+    # reads worse than the `match`. Single-statement and empty blocks stay.
+    - not:
+        has:
+          field: body
+          has:
+            kind: match_arm
+            has:
+              field: value
+              kind: block
+              has: { pattern: $STMT2, nthChild: 2 }
+    # No combinator can express these, so the warning would be unfixable.
+    # Scoped to the arms: `?`/`.await` in the SCRUTINEE is fine
+    # (`load()?.map_or(..)`, `fetch().await.map_or(..)` both work).
+    - not:
+        has:
+          field: body
+          has:
+            kind: match_arm
+            has:
+              stopBy: end
+              any:
+                - { kind: try_expression }
+                - { kind: await_expression }
+                - { kind: break_expression }
+                - { kind: continue_expression }
+                - { kind: return_expression }
+    # A guarded arm is a filter, not a map — see the note for that rewrite.
+    - not:
+        has:
+          field: body
+          has:
+            kind: match_arm
+            has:
+              field: pattern
+              kind: match_pattern
+              has: { field: condition, pattern: $GUARD }
+ignores:
+  - "**/tests/**"
+  - "**/benches/**"
+  - "**/examples/**"
+  - "vendor/**"
+  - "target/**"
+  - ".claude/worktrees/**"
+message: |
+  Verbose match on Option — consider using Option combinators.
+note: |
+  Replace:
+    fn score(value: Option<u32>) -> u32 {
+        match value {
+            Some(value) => value.saturating_mul(2),
+            None => 7,
+        }
+    }
+  with:
+    fn score(value: Option<u32>) -> u32 {
+        value.map_or_else(|| 7, |value| value.saturating_mul(2))
+    }
+  Same signature, same u32 for every input — only the spelling changes.
+
+  Reach for the LAZY forms by default:
+    opt.map_or_else(|| default(), |x| ...) — None arm computes something
+    opt.unwrap_or_else(|| ...)             — Some arm is just `x`
+    opt.ok_or_else(|| e)?                  — None arm produces an error
+  The eager forms are safe only when the fallback is a literal or an already
+  materialised value:
+    opt.map_or(0, |x| ...)                 — fallback is a total value
+    opt.unwrap_or(0)                       — same, Some arm is just `x`
+    opt.filter(|x| cond).unwrap_or(0)      — the Some arm was guarded
+  "Both arms are pure" is NOT enough to justify the eager form. The fallback
+  in `opt.map_or(expensive(), |x| ..)` runs on the Some path too, and a pure
+  fallback can still panic or cost real time. clippy::or_fun_call and
+  clippy::map_unwrap_or cover parts of this.
+
+  If the arms are statements with side effects rather than expressions, the
+  idiomatic rewrite is `if let Some(x) = opt { ... } else { ... }`, not a
+  combinator.
+
+  Documented limits:
+    - Arms whose body is a multi-statement block are not reported. Those arms
+      are running side effects, and the note's old promise to "keep the match
+      when an arm has side effects" is now enforced rather than just stated.
+      Single-statement blocks and `{}` are still reported.
+    - Arms containing `?`, `.await`, `break`, `continue`, or `return` are not
+      reported: no combinator closure can carry those out of the match. The
+      same constructs in the scrutinee are fine and still reported.
+    - Guarded arms (`Some(x) if cond => ..`) are not reported; use
+      `opt.filter(..)` first if you want to collapse one by hand.
+    - Matches with three or more arms are not reported.
+    - A match inside a `for` loop whose arm pushes onto a Vec is left to
+      match-some-push-loop, so one loop does not collect two warnings with
+      two different rewrites.
+

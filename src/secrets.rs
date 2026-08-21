@@ -54,10 +54,10 @@ impl std::fmt::Display for Secret {
 /// Surfaces a missing or locked OS credential store at startup instead of at
 /// the first save, when the user has already typed their nsec.
 pub fn store_available() -> Result<(), SecretError> {
-    match Entry::store_status() {
-        Ok(()) => Ok(()),
-        Err(e) => Err(SecretError::Keyring(e.to_string())),
-    }
+    Entry::store_status()
+        .as_ref()
+        .copied()
+        .map_err(|e| SecretError::Keyring(e.to_string()))
 }
 
 fn entry(key: &str) -> Result<Entry, SecretError> {
@@ -107,6 +107,7 @@ pub fn store_wallet_login(username: &str, password: &Secret) -> Result<(), Secre
 /// Drop a saved wallet login. Used when the signup it was saved for is known
 /// to have failed, so the entry describes an account that does not exist.
 pub fn forget_wallet_login() -> Result<(), SecretError> {
+    // ast-grep-ignore: match-result-verbose
     match entry(WALLET_LOGIN_KEY)?.delete_credential() {
         Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
         Err(e) => Err(SecretError::Keyring(e.to_string())),

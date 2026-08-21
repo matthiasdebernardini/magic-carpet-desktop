@@ -1,0 +1,95 @@
+id: silent-unwrap-or-else
+language: rust
+# Hint, not warning: a best-effort fallback is often the intended API. The
+# rule produced 62 hits on a ~90k LOC private scan, dominated by boilerplate
+# such as `EnvFilter::try_from_default_env().unwrap_or_else(..)`.
+severity: hint
+rule:
+  all:
+    - any:
+        - pattern: $EXPR.unwrap_or_else(|_| $$$BODY)
+        - pattern: $EXPR.unwrap_or_else(|$IGN| $$$BODY)
+    # The error was already logged one link up the chain — this is the exact
+    # shape the note prescribes, so it must not report itself.
+    - not:
+        pattern: $E2.inspect_err($$$I).unwrap_or_else($$$REST)
+    # A diverging fallback is invariant enforcement, not a silent default:
+    # `unwrap_or_else(|_| unreachable!())` returns nothing, it aborts. There is
+    # no "failing call is indistinguishable from a succeeding one" here.
+    - not:
+        has:
+          stopBy: end
+          kind: macro_invocation
+          regex: '^(panic|unreachable|todo|unimplemented)!'
+    - not:
+        inside:
+          stopBy: end
+          any:
+            - kind: mod_item
+            - kind: function_item
+            - kind: impl_item
+          follows:
+            stopBy:
+              not:
+                any:
+                  - kind: attribute_item
+                  - kind: line_comment
+                  - kind: block_comment
+            kind: attribute_item
+            regex: "(cfg\\(\\s*test\\b|cfg\\((all|any)\\(\\s*test\\b|,\\s*test\\b|^#\\[\\w*:*\\w*test\\])"
+constraints:
+  IGN:
+    regex: "^_"
+  # `EnvFilter::try_from_default_env()` fails when RUST_LOG is simply unset.
+  # That is not a bug, and the logger it configures does not exist yet.
+  EXPR:
+    not:
+      regex: "(try_from_default_env|from_default_env)\\s*\\(\\s*\\)$"
+ignores:
+  - "**/tests/**"
+  - "**/benches/**"
+  - "**/examples/**"
+  - "**/test_utils.rs"
+  - "vendor/**"
+  - "target/**"
+  - ".claude/worktrees/**"
+message: |
+  Silent error swallow — .unwrap_or_else(|_| ...) (and |_e|) throws the error
+  away and returns a fallback, so a failing call is indistinguishable from a
+  succeeding one. Log the error first with
+  .inspect_err(|e| tracing::warn!(%e, "context")), or propagate it with ?.
+note: |
+  Before:
+    fn port() -> Result<u16, ParseIntError> {
+        env::var("PORT").unwrap_or_else(|_| "8080".into()).parse()
+    }
+  After — same signature, same fallback, same return value for every input:
+    fn port() -> Result<u16, ParseIntError> {
+        env::var("PORT")
+            .inspect_err(|e| tracing::warn!(%e, "PORT unset, defaulting to 8080"))
+            .unwrap_or_else(|_| "8080".into())
+            .parse()
+    }
+  The AFTER deliberately adds logging on the failure path; that is the point
+  of the rule. It is not behavior-equivalent — one warn line appears where
+  there was silence. The value returned is unchanged, and the
+  `.inspect_err(..)` prefix is what silences this rule.
+
+  Deliberately NOT reported: `Option::unwrap_or_else(|| ..)` (no error
+  exists), `mutex.lock().unwrap_or_else(|p| p.into_inner())` (poison
+  recovery), `EnvFilter::try_from_default_env().unwrap_or_else(..)`, where
+  the Err only means RUST_LOG is unset, and any fallback that diverges —
+  `unwrap_or_else(|_| unreachable!())`, `panic!`, `todo!`,
+  `unimplemented!`. Those enforce an invariant instead of returning a default,
+  so nothing is being swallowed.
+
+  Documented limits:
+  - `result.unwrap_or(fallback)` swallows the error exactly the same way and
+    is not reported here, or anywhere else in this rule set: the same shape on
+    an Option is idiomatic and far more common, and ast-grep has no types.
+  - Infallible-in-practice fallbacks such as
+    `serde_json::to_string(&x).unwrap_or_else(|_| "{}".into())` still fire.
+  - ast-grep cannot see inside macro token trees.
+  - Hint-only: best-effort fallback is frequently the intended API, and
+    without types this cannot tell an intentional default from a swallowed
+    error.

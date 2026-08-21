@@ -1,0 +1,89 @@
+id: factory-factory-naming
+language: rust
+severity: warning
+rule:
+  all:
+    # The Rust `regex` crate has no backreferences, so a generic ([A-Z][a-z]+)\1
+    # detector is impossible: the doubled nouns have to be enumerated.
+    # `(?i)X_?X` covers CamelCase (ManagerManager) and snake_case
+    # (manager_manager, MANAGER_MANAGER) in one alternative.
+    - regex: "(?i)(factory_?factory|provider_?provider|manager_?manager|wrapper_?wrapper|handler_?handler|helper_?helper|service_?service|repository_?repository|controller_?controller|builder_?builder|coordinator_?coordinator|dispatcher_?dispatcher|processor_?processor|executor_?executor|listener_?listener|validator_?validator|registry_?registry|container_?container|adapter_?adapter|strategy_?strategy|context_?context|config_?config|client_?client|worker_?worker)"
+    # Declaration sites only. Matching bare identifiers made one bad name emit a
+    # finding at every usage (use path, impl header, each param, return type,
+    # each constructor call) and flooded a commit blocker with duplicates that
+    # point at code where nothing is wrong.
+    - any:
+        - kind: type_identifier
+          inside:
+            field: name
+            any:
+              - kind: struct_item
+              - kind: enum_item
+              - kind: union_item
+              - kind: trait_item
+              - kind: type_item
+        - kind: identifier
+          inside:
+            field: name
+            any:
+              - kind: function_item
+              - kind: mod_item
+              - kind: const_item
+              - kind: static_item
+              - kind: enum_variant
+    # Inline unit tests name throwaway helpers; do not block a commit on them.
+    - not:
+        inside:
+          stopBy: end
+          kind: mod_item
+          follows:
+            stopBy:
+              not:
+                kind: attribute_item
+            kind: attribute_item
+            regex: "cfg\\(test\\)"
+ignores:
+  - "**/tests/**"
+  - "**/benches/**"
+  - "**/examples/**"
+  - "vendor/**"
+  - "target/**"
+  - ".claude/worktrees/**"
+  - "**/generated/**"
+  - "**/*.pb.rs"
+message: >-
+  Doubled-abstraction name declared here; the name carries more cognitive load
+  than the implementation. Rename it to one concrete noun. Replace it with a
+  free function only when the declaration is stateless forwarding — that is a
+  separate design change.
+note: |
+  Stacked abstraction nouns (FactoryFactory, ManagerManager, ProviderProvider)
+  force the reader to decode layers that usually do not exist in the code.
+  Prefer one concrete noun.
+
+  BEFORE:
+    struct AccountManagerManager { accounts: HashMap<u64, Account> }
+    struct TransferProviderProvider { ledger: Ledger }
+
+  AFTER (rename only — same fields, same types, one concrete noun each):
+    struct AccountRegistry { accounts: HashMap<u64, Account> }
+    struct TransferSource { ledger: Ledger }
+
+  Renaming is the whole fix; nothing else about the type changes. Separately, if
+  the inner type carries no state at all, delete it and expose a free function
+  instead (`fn make_transfer(/* ... */) -> Transfer`) — but that is a real design
+  change, not the rename this rule asks for.
+
+  Documented limits (deliberate, not bugs):
+    - The noun list is enumerated, not inferred. `regex` (the Rust crate ast-grep
+      uses) has no backreferences, so a general "same word twice" detector cannot
+      be written here. Add nouns to the alternation as you meet them.
+    - Declarations only: `struct`, `enum`, `union`, `trait`, `type`, `fn`, `mod`,
+      `const`, `static`, enum variants. A doubled name used as a field name, a
+      local binding, or a macro-generated type is not reported. That is why
+      `BuilderBuilder` is safe to keep in the list even in crates that use
+      `derive_builder` — generated types never appear in the source text.
+    - `#[cfg(test)] mod ...` is skipped in any attribute order, but only when the
+      `#[cfg(test)]` sits in the attribute run directly above the `mod`.
+    - Audits of ~90k LOC of first-party Rust found zero hits. This rule is cheap
+      insurance, not a frequent finding; do not read silence as "not running".

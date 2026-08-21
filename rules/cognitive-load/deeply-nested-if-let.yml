@@ -1,0 +1,114 @@
+id: deeply-nested-if-let
+language: rust
+severity: hint
+rule:
+  all:
+    # Three `if let`s nested through the consequence branch. This is the shape
+    # `deeply-nested-if` deliberately skips (it requires plain boolean
+    # conditions), so without this rule a 3-deep extraction pyramid was reported
+    # by nothing in the set.
+    #
+    # The descents stop at closures, nested fns, async blocks and loops: a
+    # callback or a loop body is a separate reasoning scope.
+    - kind: if_expression
+    - has:
+        field: condition
+        kind: let_condition
+    - has:
+        field: consequence
+        has:
+          stopBy:
+            any:
+              - kind: closure_expression
+              - kind: function_item
+              - kind: async_block
+              - kind: for_expression
+              - kind: while_expression
+              - kind: loop_expression
+          all:
+            - kind: if_expression
+            - has:
+                field: condition
+                kind: let_condition
+            - has:
+                field: consequence
+                has:
+                  stopBy:
+                    any:
+                      - kind: closure_expression
+                      - kind: function_item
+                      - kind: async_block
+                      - kind: for_expression
+                      - kind: while_expression
+                      - kind: loop_expression
+                  all:
+                    - kind: if_expression
+                    - has:
+                        field: condition
+                        kind: let_condition
+    # Inline unit tests are not production reading load.
+    - not:
+        inside:
+          stopBy: end
+          kind: mod_item
+          follows:
+            stopBy:
+              not:
+                kind: attribute_item
+            kind: attribute_item
+            regex: "cfg\\(test\\)"
+ignores:
+  - "**/tests/**"
+  - "**/benches/**"
+  - "**/examples/**"
+  - "vendor/**"
+  - "target/**"
+  - ".claude/worktrees/**"
+  - "**/generated/**"
+  - "**/*.pb.rs"
+message: >-
+  Three nested if-let checks form an extraction pyramid. Flatten it with `?`,
+  `let ... else`, or a helper when that preserves the surrounding control flow.
+note: |
+  BEFORE (3 nested if-lets — the reader holds three half-unwrapped values at
+  once, and the real result is buried three blocks deep):
+    fn owner_name(account: Option<&Account>) -> Option<&str> {
+        if let Some(account) = account {
+            if let Some(owner) = account.owner.as_ref() {
+                if let Some(name) = owner.display_name.as_deref() {
+                    return Some(name);
+                }
+            }
+        }
+        None
+    }
+
+  AFTER (same lookup order, same short-circuit points, same None/Some result):
+    fn owner_name(account: Option<&Account>) -> Option<&str> {
+        let account = account?;
+        let owner = account.owner.as_ref()?;
+        owner.display_name.as_deref()
+    }
+
+  `?` bails at exactly the point each `if let` fell through to the enclosing
+  `None`, so the rewrite is behavior-equivalent ONLY when every fall-through
+  path produced the same value. If the middle `if let` had an `else` doing real
+  work, keep it — use `let ... else` for that arm instead:
+      let Some(owner) = account.owner.as_ref() else {
+          audit_log.record_missing_owner(account.id);
+          return None;
+      };
+
+  Documented limits (deliberate, not bugs):
+    - Nesting is only counted through the `consequence` branch. An
+      `else if let` ladder reads top-to-bottom and is not reported.
+    - Every participating `if` must have a `let` condition. A mixed
+      `if let` / plain `if` nest is out of scope here; `deeply-nested-if`
+      covers the all-boolean case.
+    - The walk stops at closures, nested `fn` items, `async` blocks and loops.
+    - `while let` is a loop, not an extraction pyramid, and is not counted.
+    - A 4-deep nest reports twice (once per eligible outer `if let`), the same
+      way `deeply-nested-if` does: each report names a different level you can
+      flatten.
+    - `#[cfg(test)] mod ...` is skipped in any attribute order, but only when the
+      `#[cfg(test)]` sits in the attribute run directly above the `mod`.

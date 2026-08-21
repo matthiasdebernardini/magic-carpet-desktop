@@ -1,0 +1,118 @@
+id: manual-find-loop
+language: rust
+severity: hint
+rule:
+  all:
+    - kind: expression_statement
+    - has:
+        pattern: |
+          for $X in $ITER {
+            if $COND {
+              $FOUND = Some($VAL);
+              break;
+            }
+          }
+    # Comments between the declaration and the loop are fine; an executable
+    # statement is not. `stopBy: end` crossed arbitrary statements, so a read
+    # or a reassignment of the flag between the two lines still reported, and
+    # the combinator rewrite would have dropped it.
+    - follows:
+        stopBy:
+          not:
+            any:
+              - kind: line_comment
+              - kind: block_comment
+        any:
+          - pattern: let mut $FOUND = None;
+          - pattern: "let mut $FOUND: Option<$T> = None;"
+    # Skip inline `#[cfg(test)] mod tests` (also cfg(all(test, ..)) / cfg(any(test, ..))),
+    # tolerating one extra attribute or a comment between the attribute and the mod.
+    # Deliberately does NOT match cfg(not(test)), which gates production code.
+    - not:
+        inside:
+          stopBy: end
+          kind: mod_item
+          follows:
+            any:
+              - kind: attribute_item
+                regex: "cfg\\((?:(?:all|any)\\()?\\s*test\\s*[,)]"
+              - kind: attribute_item
+                follows:
+                  kind: attribute_item
+                  regex: "cfg\\((?:(?:all|any)\\()?\\s*test\\s*[,)]"
+              - kind: line_comment
+                follows:
+                  kind: attribute_item
+                  regex: "cfg\\((?:(?:all|any)\\()?\\s*test\\s*[,)]"
+              - kind: block_comment
+                follows:
+                  kind: attribute_item
+                  regex: "cfg\\((?:(?:all|any)\\()?\\s*test\\s*[,)]"
+constraints:
+  X:
+    kind: identifier
+  # The stored value has to come from the loop variable. Without this, a loop
+  # that parks an unrelated constant in `found` gets `.find(...)` advice that
+  # does not fit it.
+  VAL:
+    any:
+      - pattern: $X
+      - pattern: $X.$FIELD
+      - pattern: $X.clone()
+ignores:
+  - "**/tests/**"
+  - "**/benches/**"
+  - "**/examples/**"
+  - "vendor/**"
+  - "target/**"
+  - ".claude/worktrees/**"
+message: |
+  Manual `find` loop — use `iter.find(...)`, possibly followed by `.map(...)`.
+  Storing `Some(x.field)` or `Some(x.clone())` is a `.find(..).map(..)` or a
+  `.find_map(..)`, not a bare `.find()`.
+note: |
+  Replace:
+    fn first_positive(items: Vec<i32>) -> Option<i32> {
+        let mut found = None;
+        for x in items {
+            if pred(&x) {
+                found = Some(x);
+                break;
+            }
+        }
+        found
+    }
+  with:
+    fn first_positive(items: Vec<i32>) -> Option<i32> {
+        items.into_iter().find(|x| pred(x))
+    }
+  Same signature, same result for every input, and `.find()` short-circuits on
+  the first match exactly like the `break` did.
+
+  `Iterator::find` takes `FnMut(&Self::Item) -> bool` — a REFERENCE, unlike
+  `all`/`any`/`position`, which pass the item by value. That is why the loop's
+  `pred(&x)` becomes `pred(x)` in the closure. `.find()` also needs an
+  Iterator, so a `Vec` or slice has to go through `.into_iter()` / `.iter()`
+  first; the `for` loop did that implicitly.
+
+  If the loop stored a projection instead of the item:
+    for it in items {
+        if it.ok { found = Some(it.id); break; }
+    }
+  use `items.into_iter().find(|it| it.ok).map(|it| it.id)`, or `.find_map(..)`
+  when the test and the projection are one step. If you only need a yes/no
+  answer, [[manual-any-loop]] applies and `.any(...)` reads more directly than
+  binding the value just to throw it away.
+
+  Documented limits — only the tight shape is detected:
+    - The `if` must be the loop's only statement, and the assignment must be
+      followed by a plain `break`. A labelled `break 'outer`, a no-break
+      variant, or any extra statement in the body hides the match.
+    - The stored value must be the loop variable, a field of it, or a clone of
+      it. Anything else is not a `.find()`.
+    - The `let mut` declaration must be the loop's immediate predecessor in
+      the same block. Comments in between are fine; any executable statement
+      is not — reading or reassigning the accumulator before the loop means
+      `.find()` would drop work, so the rule stays quiet.
+    - Hint-only: the shape never appeared once in a ~90k LOC scan of real
+      code.

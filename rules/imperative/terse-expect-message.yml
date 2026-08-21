@@ -1,0 +1,99 @@
+id: terse-expect-message
+language: rust
+severity: hint
+rule:
+  kind: call_expression
+  all:
+    - has:
+        field: function
+        kind: field_expression
+        has:
+          field: field
+          regex: '^expect(_err)?$'
+    - has:
+        field: arguments
+        has:
+          kind: string_literal
+          has:
+            kind: string_content
+            regex: "^ *[A-Za-z0-9_'./&:!()-]* *([A-Za-z0-9_'./&:!()-]+ *)?$"
+    # Skip inline `#[cfg(test)] mod tests` (also cfg(all(test, ..)) /
+    # cfg(any(test, ..))), tolerating one extra attribute or a comment between
+    # the attribute and the mod. Deliberately does NOT match cfg(not(test)),
+    # which gates production code.
+    - not:
+        inside:
+          stopBy: end
+          kind: mod_item
+          follows:
+            any:
+              - kind: attribute_item
+                regex: "cfg\\((?:(?:all|any)\\()?\\s*test\\s*[,)]"
+              - kind: attribute_item
+                follows:
+                  kind: attribute_item
+                  regex: "cfg\\((?:(?:all|any)\\()?\\s*test\\s*[,)]"
+              - kind: line_comment
+                follows:
+                  kind: attribute_item
+                  regex: "cfg\\((?:(?:all|any)\\()?\\s*test\\s*[,)]"
+              - kind: block_comment
+                follows:
+                  kind: attribute_item
+                  regex: "cfg\\((?:(?:all|any)\\()?\\s*test\\s*[,)]"
+ignores:
+  - "**/tests/**"
+  - "**/benches/**"
+  - "**/examples/**"
+  - "**/test_utils.rs"
+  - "vendor/**"
+  - ".claude/worktrees/**"
+  - "target/**"
+message: |
+  `.expect()` message is a noun, not a reason. When this panics in production
+  the log line reads `panicked at 'midnight'` and nobody can tell what was
+  violated. An expect message should state the invariant that makes the panic
+  unreachable, so the reader can check the claim and the on-call engineer knows
+  what broke.
+note: |
+  Convention: the message completes the sentence "this cannot fail because ...".
+
+  BEFORE (panic message names the value, not the guarantee):
+    fn day_start(date: NaiveDate) -> NaiveDateTime {
+        date.and_hms_opt(0, 0, 0).expect("midnight")
+    }
+
+    fn limiter() -> GovernorConfig {
+        GovernorConfigBuilder::default().finish().expect("governor config")
+    }
+
+    fn parse(raw: &str) -> i32 {
+        raw.parse::<i32>().expect("number")
+    }
+
+  AFTER (same signatures, same values, same panic on the same inputs; only the
+  payload string changes):
+    fn day_start(date: NaiveDate) -> NaiveDateTime {
+        date.and_hms_opt(0, 0, 0)
+            .expect("0:00:00 is a valid time of day")
+    }
+
+    fn limiter() -> GovernorConfig {
+        GovernorConfigBuilder::default()
+            .finish()
+            .expect("governor defaults are non-zero so finish always returns Some")
+    }
+
+    fn parse(raw: &str) -> i32 {
+        raw.parse::<i32>()
+            .expect("raw was validated as ASCII digits above")
+    }
+  Panic behaviour is byte-for-byte identical apart from the message text.
+
+  Documented limits: the threshold is two words or fewer, so it passes real
+  justifications like "static regex compiles" and "arena holds valid utf8" but
+  also passes a three-word non-reason like "the config file". It is a floor on
+  effort, not a judge of content. The `#[cfg(test)]` exclusion tolerates ONE
+  comment or extra attribute between `#[cfg(test)]` and `mod tests`; two or
+  more defeat it. A `#[test]` fn outside a `#[cfg(test)]` module is not
+  excluded here (unlike in [[panic-in-library]]).

@@ -1,0 +1,122 @@
+id: god-struct-many-fields
+language: rust
+severity: off
+rule:
+  all:
+    - kind: struct_item
+    - any:
+        # braced struct: 13th field_declaration
+        - has:
+            kind: field_declaration_list
+            has:
+              kind: field_declaration
+              nthChild:
+                position: 13
+                ofRule:
+                  kind: field_declaration
+        # tuple struct: 13th positional field. ofRule is load-bearing —
+        # a bare nthChild also counts `pub`, attribute and COMMENT nodes, which
+        # made a 7-field `pub struct T(/* id */ pub u64, ...)` look like 13+.
+        - has:
+            kind: ordered_field_declaration_list
+            has:
+              nthChild:
+                position: 13
+                ofRule:
+                  not:
+                    any:
+                      - kind: visibility_modifier
+                      - kind: attribute_item
+                      - kind: line_comment
+                      - kind: block_comment
+    # CLI definitions only: the field count is dictated by the argument surface
+    # and splitting the struct changes the parsed command line. `(?s)` is
+    # load-bearing — `.` does not cross newlines by default, so a rustfmt-style
+    # multiline `#[derive(\n Debug,\n clap::Parser,\n)]` was NOT exempted while
+    # the same derive written on one line was. Serialize/Deserialize/FromRow are
+    # deliberately NOT exempt: a serializable struct can still be a God object.
+    # Generated schema code is excluded by path instead (see `ignores`).
+    - not:
+        follows:
+          stopBy:
+            not:
+              kind: attribute_item
+          kind: attribute_item
+          regex: "(?s)derive\\(.*(?:Parser|Args|Subcommand)"
+ignores:
+  - "**/tests/**"
+  - "**/benches/**"
+  - "**/examples/**"
+  - "vendor/**"
+  - "target/**"
+  - ".claude/worktrees/**"
+  - "**/schema.rs"
+  - "**/*.pb.rs"
+  - "**/generated/**"
+message: >-
+  This struct has 13+ fields. Review whether the fields form coherent clusters
+  worth grouping into value objects; keep the struct intact when it already
+  represents one deep module or an externally dictated schema.
+note: |
+  HOW THIS RULE RUNS: it ships at `severity: off`, so it is absent from the
+  default gates — plain `sg scan` (CI) and the pre-commit hook never report it.
+  It is an opt-in review trigger — a human or an AI review agent turns it on for
+  one pass:
+      sg scan --warning=god-struct-many-fields src/   # advisory, exit 0
+      sg scan --error=god-struct-many-fields src/     # exit 1 on a hit
+  Promoting it with `--error` DOES exit nonzero; that is a deliberate signal you
+  asked for, not a build gate the rule imposes on everyone.
+
+  Working memory holds ~4 chunks; a struct with many flat fields forces a reader
+  to track them all at once. This is a GENEROUS review trigger, not a hard cap —
+  a large struct that is one coherent deep module (a simple interface over
+  complex hidden state) is fine. Do not split it just to hit a number.
+
+  BEFORE (13 flat fields — fires):
+    pub struct Account {
+        id: u64,
+        owner_id: u64,
+        balance: i64,
+        available_balance: i64,
+        pending_balance: i64,
+        credit_limit: i64,
+        debit_limit: i64,
+        frozen: bool,
+        kyc_verified: bool,
+        daily_transfer_limit: i64,
+        monthly_transfer_limit: i64,
+        last_transfer_at: u64,
+        overdraft_count: u32,
+    }
+
+  AFTER (same 13 pieces of data, same types, regrouped into coherent value
+  objects — nothing added, nothing dropped; only the access paths change,
+  e.g. `a.balance` becomes `a.balances.total`):
+    pub struct Balances { total: i64, available: i64, pending: i64 }
+    pub struct TransferLimits { credit: i64, debit: i64, daily: i64, monthly: i64 }
+    pub struct AccountStatus { frozen: bool, kyc_verified: bool, overdraft_count: u32 }
+
+    pub struct Account {
+        id: u64,
+        owner_id: u64,
+        balances: Balances,
+        limits: TransferLimits,
+        status: AccountStatus,
+        last_transfer_at: u64,
+    }
+
+  Documented limits (deliberate, not bugs):
+    - It counts FIELDS, not chunks. A 13-field struct whose fields are already all
+      value objects (`database: DatabaseConfig, llm: LlmConfig, ...`) still fires —
+      that shape is already the AFTER state above. Read the hit and dismiss it.
+    - Only `clap` CLI derives (Parser / Args / Subcommand) are skipped: the field
+      count IS the command-line surface. The skip is multiline-aware and only
+      sees the attribute run directly above the struct.
+    - `Serialize` / `Deserialize` / `FromRow` structs are NOT skipped. A struct
+      being serializable does not stop it accreting responsibilities. Checked-in
+      generated schema code is excluded by path (`**/schema.rs`, `**/*.pb.rs`,
+      `**/generated/**`); a hand-written wire struct you cannot split is a hit to
+      dismiss.
+    - Enum variants are not counted. A 15-field `enum E { V { .. } }` is silent.
+    - Both braced structs and tuple structs are counted; a tuple struct at this
+      size is worse, since the reader has only positions to go on.

@@ -137,10 +137,10 @@ impl App {
             _ => Screen::Onboarding(OnboardStep::Key),
         };
 
-        let status = match keychain {
-            Ok(()) => String::new(),
-            Err(e) => format!("The OS keychain is not available: {e}"),
-        };
+        let status = keychain
+            .err()
+            .map(|e| format!("The OS keychain is not available: {e}"))
+            .unwrap_or_default();
 
         // The key in the keychain is the source of truth for who we are. Derive
         // the npub from it rather than trusting whatever the config last wrote,
@@ -255,10 +255,13 @@ impl App {
                 refused_bounties.push(bounty.id.clone());
                 continue;
             }
-            for claim in self.claims.get(&bounty.id).into_iter().flatten() {
-                if !claim.is_payable() || claim.already_handled() {
-                    continue;
-                }
+            let payable = self
+                .claims
+                .get(&bounty.id)
+                .into_iter()
+                .flatten()
+                .filter(|c| c.is_payable() && !c.already_handled());
+            for claim in payable {
                 let Some(address) = claim.claim_address.clone() else {
                     continue;
                 };

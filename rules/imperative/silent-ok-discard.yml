@@ -1,0 +1,79 @@
+id: silent-ok-discard
+language: rust
+severity: warning
+rule:
+  all:
+    - pattern: $EXPR.ok()
+    - inside:
+        kind: expression_statement
+        stopBy: neighbor
+    # No `write!` / `writeln!` / `flush()` exemption. ast-grep has no type
+    # information, so it cannot tell `write!(&mut String, ..)` — infallible —
+    # from `write!(file, ..)` or `write!(socket, ..)`, which can fail and
+    # whose failure is often the only report that a write was lost. `flush()`
+    # is the same: on a File it is where the real I/O error surfaces.
+    - not:
+        inside:
+          stopBy: end
+          any:
+            - kind: mod_item
+            - kind: function_item
+            - kind: impl_item
+          follows:
+            stopBy:
+              not:
+                any:
+                  - kind: attribute_item
+                  - kind: line_comment
+                  - kind: block_comment
+            kind: attribute_item
+            regex: "(cfg\\(\\s*test\\b|cfg\\((all|any)\\(\\s*test\\b|,\\s*test\\b|^#\\[\\w*:*\\w*test\\])"
+ignores:
+  - "**/tests/**"
+  - "**/benches/**"
+  - "**/examples/**"
+  - "**/test_utils.rs"
+  - "vendor/**"
+  - "target/**"
+  - ".claude/worktrees/**"
+message: |
+  Silent .ok() discard — `expr.ok();` as a bare statement on a Result turns
+  the error into None and throws it away, so the failure leaves no trace.
+  (If this `ok()` is your own inherent method, the rule cannot tell — ignore
+  it.) Log the error, or propagate it with ?.
+note: |
+  Before:
+    fn shutdown(tx: &Sender<Msg>) {
+        tx.send(Msg::Stop).ok();
+    }
+  After — same signature, same control flow, the failure is still not
+  propagated and the caller sees nothing different:
+    fn shutdown(tx: &Sender<Msg>) {
+        if let Err(e) = tx.send(Msg::Stop) {
+            // receiver already dropped during shutdown; nothing to recover
+            tracing::debug!(error = %e, "shutdown notify failed");
+        }
+    }
+  The AFTER deliberately adds error visibility; that is the point of the rule.
+  It is not behavior-equivalent: a failed send now emits one debug log line.
+
+  If the failure really is ignorable, `let _ = tx.send(Msg::Stop);` is exactly
+  behavior-equivalent to the BEFORE — but put the reason on the line directly
+  above it, or the sibling rule let-underscore-call flags it in turn.
+
+  Documented limits:
+  - Only `expr.ok();` in statement position is seen. A tail-position
+    `expr.ok()` in a `-> ()` function is the same bug and is NOT reported;
+    widening to block tails false-positives on the legitimate
+    `fn f(s: &str) -> Option<u32> { s.parse().ok() }`. clippy's
+    `unused_results` covers that case.
+  - `write!(..).ok()`, `writeln!(..).ok()` and `flush().ok()` ARE reported.
+    They used to be exempt on the theory that the target is always a String,
+    but nothing here proves that: `write!(file, ..)` and `socket.flush()` can
+    fail, and there `.ok()` throws away the only report of a lost write. When
+    the target really is a String, say so —
+    `write!(buf, "..").expect("writing to a String cannot fail")` — or use
+    `let _ = write!(buf, "..");` with a comment above it.
+  - There is no type information, so an inherent `ok()` method of your own
+    that returns `()` is reported too.
+  - Severity stays `warning`, not `hint`: every match discards a Result.

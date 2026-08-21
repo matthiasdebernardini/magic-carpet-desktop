@@ -1,0 +1,102 @@
+id: map-collect-loop
+language: rust
+# Hint, not warning: without type information the receiver of `.push(..)` may
+# be any type with an inherent `push`, and the rewrite is a spelling change.
+severity: hint
+rule:
+  all:
+    - kind: expression_statement
+    - has:
+        pattern: |
+          for $X in $ITER {
+            $VEC.push($EXPR);
+          }
+    # `.await` in the pushed expression has no `Iterator::map` equivalent on
+    # stable, so the suggested rewrite would not compile.
+    - not:
+        has:
+          stopBy: end
+          kind: await_expression
+    # Step aside for any pre-sized Vec. All four declaration spellings and the
+    # comment-tolerant traversal are copied from with-capacity-push-loop, so a
+    # `let mut v: Vec<T> = Vec::with_capacity(n);` or a turbofish spelling no
+    # longer collects two diagnostics with two different messages.
+    #
+    # When the capacity is unrelated to the iterated source, with-capacity
+    # -push-loop stays quiet too, and that is deliberate: `collect()` does not
+    # reproduce a hand-picked capacity, so neither rule should ask for the
+    # rewrite.
+    - not:
+        follows:
+          stopBy:
+            not:
+              any:
+                - kind: line_comment
+                - kind: block_comment
+          any:
+            - pattern: let mut $VEC = Vec::with_capacity($CAP);
+            - pattern: "let mut $VEC: $CT = Vec::with_capacity($CAP);"
+            - pattern: "let mut $VEC = Vec::<$CT>::with_capacity($CAP);"
+            - pattern: "let mut $VEC: $CT = Vec::<$CT2>::with_capacity($CAP);"
+constraints:
+  VEC:
+    not:
+      kind: call_expression
+  # `out.push(out.len())` cannot become `.map(..).collect()`: the closure
+  # would have to read the collection being built.
+  EXPR:
+    not:
+      any:
+        - pattern: $VEC
+        - has:
+            pattern: $VEC
+            stopBy: end
+ignores:
+  - "**/tests/**"
+  - "**/benches/**"
+  - "**/examples/**"
+  - "vendor/**"
+  - "target/**"
+  - ".claude/worktrees/**"
+message: |
+  Push-only loop — consider iter.map(...).collect() instead.
+note: |
+  Replace:
+    fn double_all(items: Vec<i32>) -> Vec<i32> {
+        let mut out = Vec::new();
+        for x in items {
+            out.push(x * 2);
+        }
+        out
+    }
+  with:
+    fn double_all(items: Vec<i32>) -> Vec<i32> {
+        items.into_iter().map(|x| x * 2).collect()
+    }
+  Same signature, same returned Vec, same order — only the spelling changes.
+
+  If `out` already exists and must keep its current contents, extend it
+  instead of rebinding it:
+    out.extend(items.into_iter().map(|x| x * 2));
+  If the pushed expression is fallible, collect the Result and keep the `?`:
+    let out: Vec<i32> = items.into_iter().map(parse).collect::<Result<_, _>>()?;
+
+  The filter-then-push variant (`for x in items { if cond { out.push(x); } }`)
+  never matches this rule — the loop body is an `if`, not a push — and is
+  covered by filter-in-loop. Chained-method receivers
+  (`map.entry(k).or_default().push(v)`) are excluded by the VEC constraint
+  because they bucket into a HashMap instead of appending to one Vec.
+
+  Documented limits:
+    - Loops whose pushed expression contains `.await` are skipped: there is no
+      async closure for `Iterator::map` on stable, so no correct rewrite exists.
+    - A push that reads the destination (`out.push(out.len())`) is skipped:
+      the closure cannot borrow the collection `collect()` is filling (E0502).
+    - Any preceding `Vec::with_capacity(..)` declaration silences this rule,
+      in all four spellings (plain, typed-let, turbofish, both) and across
+      comments. When the capacity was measured from the iterated source,
+      with-capacity-push-loop reports instead; when it was picked by hand,
+      neither rule reports, because `collect()` will not reproduce it.
+    - Hint-only: with no type information the receiver could be any type with
+      an inherent `push`, and the rewrite is a spelling change rather than a
+      correctness fix.

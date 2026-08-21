@@ -414,6 +414,7 @@ mod tests {
             .payment_secret(lightning_invoice::PaymentSecret([0x33; 32]))
             .current_timestamp()
             .min_final_cltv_expiry_delta(144);
+        // ast-grep-ignore: match-option-verbose
         let builder = match amount_msats {
             Some(msats) => builder.amount_milli_satoshis(msats),
             None => builder,

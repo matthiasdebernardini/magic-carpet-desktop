@@ -1,0 +1,98 @@
+id: is-err-then-unwrap-err
+language: rust
+severity: warning
+rule:
+  all:
+    - any:
+        - pattern: |
+            if $RES.is_err() {
+              $$$
+            }
+        - pattern: |
+            if !$RES.is_ok() {
+              $$$
+            }
+    - any:
+        - has:
+            pattern: $RES.unwrap_err()
+            stopBy: end
+        - has:
+            pattern: $RES.expect_err($$$)
+            stopBy: end
+        - has:
+            pattern: $RES.as_ref().unwrap_err()
+            stopBy: end
+        - has:
+            pattern: $RES.as_ref().expect_err($$$)
+            stopBy: end
+    # Rebinding or reassigning the receiver inside the branch means the
+    # `unwrap_err()` no longer inspects the value `is_err()` tested, so
+    # `if let Err(e) = res` is NOT the same program.
+    - not:
+        has:
+          field: consequence
+          has:
+            stopBy: end
+            any:
+              - pattern: $RES = $NEW
+              - pattern: let $RES = $NEW;
+              - pattern: "let mut $RES = $NEW;"
+              - pattern: "let $RES: $NT = $NEW;"
+constraints:
+  # The receiver must be a plain binding. `if make().is_err() {
+  # make().unwrap_err() }` calls the fallible thing twice; binding once is a
+  # behavior change, not a refactor, so it is out of scope.
+  RES:
+    kind: identifier
+ignores:
+  - "**/tests/**"
+  - "**/benches/**"
+  - "**/examples/**"
+  - "vendor/**"
+  - "target/**"
+  - ".claude/worktrees/**"
+message: |
+  `if r.is_err()` + `r.unwrap_err()` — use `if let Err(e) = r` to bind once.
+note: |
+  Replace:
+    fn error_len(result: Result<u32, String>) -> Option<usize> {
+        if result.is_err() {
+            Some(result.unwrap_err().len())
+        } else {
+            None
+        }
+    }
+  with:
+    fn error_len(result: Result<u32, String>) -> Option<usize> {
+        if let Err(error) = result {
+            Some(error.len())
+        } else {
+            None
+        }
+    }
+  Same signature, same Option for every input; `result` is consumed either
+  way.
+
+  `is_err()` + `unwrap_err()` inspects the Result twice and re-panics if the
+  two checks ever drift apart (a refactor that changes the condition turns a
+  logged error into a panic); `if let Err(e)` binds once and cannot panic.
+  `expect_err("checked")` is the same defect with a nicer panic message.
+  When the block only propagates, prefer `res?` or `res.map_err(..)?`.
+
+  Documented limits:
+    - The receiver must be a plain identifier. `if make().is_err() {
+      make().unwrap_err() }` calls the fallible thing twice, and binding once
+      changes behavior — that is a bug report, not a refactor, so it is not
+      reported here.
+    - A branch that reassigns or shadows the receiver
+      (`res = other;`, `let res = compute();`) is skipped: the two `res` are
+      different values and the `if let Err(e)` rewrite would be wrong.
+    - An `unwrap_err()` inside a macro argument
+      (`tracing::error!("{}", res.unwrap_err())`) is invisible: tree-sitter
+      parses macro bodies as opaque token trees. A textual token-tree match
+      was tried and removed — it could not back-reference the receiver, so it
+      reported unwraps on unrelated variables and even on string contents.
+      Pair with `clippy::unnecessary_unwrap` (default-on), which is type-aware
+      and runs earlier in the same pre-commit hook.
+
+  This is the Err sibling of [[is-ok-then-unwrap]] / [[is-some-then-unwrap]].

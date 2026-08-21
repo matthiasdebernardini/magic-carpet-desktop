@@ -1,0 +1,114 @@
+id: match-ok-push-loop
+language: rust
+severity: warning
+# Matched with exact whole-loop patterns that back-reference the Ok payload.
+# A relational "some arm contains a push" check was tried and removed: it also
+# reported `Ok(y) => out.push(0)`, `Ok(y) => { audit(y); out.push(y); }`, and
+# loops that do more work after the match — none of which `.filter_map(..)`
+# reproduces.
+#
+# Only the comma-less spelling of each arm list is listed. ast-grep treats the
+# arm separator as an unnamed node, so the comma-less pattern matches BOTH
+# `Ok(y) => out.push(y),` and rustfmt's block-bodied `Ok(y) => { .. }` with no
+# comma; the comma-ful pattern matches strictly fewer shapes.
+rule:
+  all:
+    - any:
+        - pattern: |
+            for $X in $ITER {
+              match $EXPR {
+                Ok($Y) => $OKBODY
+                $ERRPAT => $ERRBODY
+              }
+            }
+        - pattern: |
+            for $X in $ITER {
+              match $EXPR {
+                $ERRPAT => $ERRBODY
+                Ok($Y) => $OKBODY
+              }
+            }
+    # `Ok(y) if cond` is a filter, not a filter_map. A bare metavariable in
+    # pattern position matches a guarded arm too, so the guard has to be
+    # excluded explicitly.
+    - not:
+        has:
+          kind: match_arm
+          has:
+            field: pattern
+            kind: match_pattern
+            has: { field: condition, pattern: $GUARD }
+          stopBy: end
+constraints:
+  # The Ok arm must push the bound payload and nothing else. A transform
+  # (`out.push(g(y))`), a constant (`out.push(0)`), or an extra statement all
+  # need a different rewrite, so none of them match.
+  OKBODY:
+    any:
+      - pattern: $VEC.push($Y)
+      - all:
+          - kind: block
+          - has: { pattern: "$VEC.push($Y);" }
+          - not: { has: { kind: expression_statement, nthChild: 2 } }
+  ERRPAT:
+    regex: "^(Err\\(_\\)|Err\\(\\.\\.\\)|_)$"
+  ERRBODY:
+    any:
+      - { kind: block, regex: "^\\{\\s*\\}$" }
+      - { kind: unit_expression }
+      - { kind: continue_expression }
+ignores:
+  - "**/tests/**"
+  - "**/benches/**"
+  - "**/examples/**"
+  - "vendor/**"
+  - "target/**"
+  - ".claude/worktrees/**"
+message: |
+  Match-Ok-push loop — collapse into `.filter_map(...)`.
+note: |
+  Replace:
+    fn parse_all(items: Vec<String>) -> Vec<i32> {
+        let mut out = Vec::new();
+        for x in items {
+            match x.parse::<i32>() {
+                Ok(y) => out.push(y),
+                Err(_) => {}
+            }
+        }
+        out
+    }
+  with:
+    fn parse_all(items: Vec<String>) -> Vec<i32> {
+        items
+            .into_iter()
+            .filter_map(|x| x.parse::<i32>().ok())
+            .collect()
+    }
+  Same signature, same Vec, same order, and errors are dropped silently in
+  both versions — the rewrite changes spelling, not behaviour.
+
+  If the push transforms the binding (`out.push(g(y))`), keep the transform
+  inside the closure so it is not lost:
+    .filter_map(|x| f(x).map(g).ok())
+  Expect silent-filter-map-ok to report that rewrite — correctly, because the
+  loop it replaced was already dropping errors silently. To make the rewrite
+  clean, either log on the way past:
+    .filter_map(|x| f(x).inspect_err(|e| warn!(%e, "skipped")).ok())
+  or stop dropping errors at all:
+    let out: Vec<i32> = items.into_iter().map(f).collect::<Result<_, _>>()?;
+  Both of those change behaviour on purpose; the plain rewrite above does not.
+
+  Documented limits:
+    - The `match` must be the loop body's ONLY statement. Work after the match
+      (`Err(_) => continue,` then `audit();`) is not reported: the plain
+      `.filter_map(..)` rewrite would drop it.
+    - The Ok arm must push the bound payload and nothing else. A constant
+      (`Ok(y) => out.push(0)`), a transform (`out.push(g(y))`), and an extra
+      effect (`Ok(y) => { audit(y); out.push(y); }`) are all skipped.
+    - The Err arm must be `Err(_)`, `Err(..)` or `_`, with a body of `{}`,
+      `()` or `continue`. Anything else is doing work.
+    - Matches with a third arm or with a guarded arm are not reported, because
+      `.filter_map()` cannot express either.
+    - Nested payload patterns (`Ok(Some(y))`) are not reported: `.ok()` alone
+      yields `Option<Option<_>>` there, so the advice would be wrong.

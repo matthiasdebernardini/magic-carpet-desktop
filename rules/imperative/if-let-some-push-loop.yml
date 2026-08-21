@@ -1,0 +1,80 @@
+id: if-let-some-push-loop
+language: rust
+severity: hint
+rule:
+  all:
+    # `$VEC.push($Y)` back-references the bound payload. Pushing a combination
+    # (`out.push(x + y)`) or a nested pattern (`Some(Ok(y))`) needs a different
+    # rewrite, so neither fires. This also drops the loop-invariant-scrutinee
+    # and read-the-accumulator shapes, which do not borrow-check as a chain.
+    - pattern: |
+        for $X in $ITER {
+          if let Some($Y) = $EXPR {
+            $VEC.push($Y);
+          }
+        }
+    # ast-grep matches an else-less `if` pattern against an if WITH an else, so
+    # the else arm has to be excluded explicitly — otherwise the rule
+    # contradicts its own note. `kind: else_clause` also covers `else if`
+    # chains, which a `} else { $$$ }` pattern would miss.
+    - not:
+        has:
+          kind: else_clause
+          stopBy: end
+constraints:
+  # A scrutinee that reads the destination (`out.pop()`) cannot move into the
+  # `filter_map` closure: `extend` already holds `out` mutably borrowed while
+  # the iterator runs (E0502).
+  EXPR:
+    not:
+      any:
+        - pattern: $VEC
+        - has:
+            pattern: $VEC
+            stopBy: end
+ignores:
+  - "**/tests/**"
+  - "**/benches/**"
+  - "**/examples/**"
+  - "vendor/**"
+  - "target/**"
+  - ".claude/worktrees/**"
+message: |
+  Conditional-push loop on Option — use `.filter_map()` instead.
+note: |
+  Replace:
+    fn half(x: i32) -> Option<i32> {
+        if x % 2 == 0 { Some(x / 2) } else { None }
+    }
+
+    fn halves(items: Vec<i32>) -> Vec<i32> {
+        let mut out = Vec::new();
+        for x in items {
+            if let Some(y) = half(x) {
+                out.push(y);
+            }
+        }
+        out
+    }
+  with:
+    fn halves(items: Vec<i32>) -> Vec<i32> {
+        items.into_iter().filter_map(half).collect()
+    }
+  `.into_iter()` is not optional when the source is a collection — `Vec` is
+  not an `Iterator`, and `items.filter_map(..)` fails to compile (E0599).
+
+  When `out` already exists and must keep what it holds:
+    out.extend(items.into_iter().filter_map(half));
+
+  When you push a transform of the payload rather than the payload itself:
+    out.extend(items.into_iter().filter_map(|x| half(x).map(|y| g(y))));
+  Nested patterns (`Some(Ok(y))`) need `.and_then(|r| r.ok())`.
+
+  Documented limits: the rule stays quiet when the `if let` has an `else` arm
+  (both Some and None are handled — keep the explicit loop), when the push is
+  not the bound payload itself, and when the `if` body holds any statement
+  besides the push. It is also quiet when the scrutinee reads the vec you are
+  pushing into (`out.pop()`, `out.last()`) — `extend` holds `out` mutably
+  borrowed while the iterator runs, so no chain can borrow it again (E0502).
+  Hint-only: this is Option plumbing, not an error-handling defect.
+  Sibling: [[if-let-ok-push-loop]].

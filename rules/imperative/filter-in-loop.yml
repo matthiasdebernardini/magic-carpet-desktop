@@ -1,0 +1,143 @@
+id: filter-in-loop
+language: rust
+severity: warning
+rule:
+  all:
+    - pattern: |
+        for $X in $ITER {
+          $$$HEAD
+          if $COND {
+            $VEC.push($EXPR);
+          }
+        }
+    # `if c { a.push(x) } else { b.push(x) }` is `.partition()`, not `.filter()`.
+    - not:
+        has:
+          kind: if_expression
+          all:
+            - has:
+                pattern: $VEC.push($EXPR)
+                stopBy: end
+            - has:
+                kind: else_clause
+          stopBy: end
+    # Statements before the guard run for EVERY element; only pure bindings
+    # (`let ..`) survive the move into the iterator chain.
+    - not:
+        has:
+          field: body
+          has:
+            kind: expression_statement
+            not:
+              has:
+                kind: if_expression
+    # `out.push(fetch(x).await)` needs a Stream, not an iterator chain.
+    - not:
+        has:
+          kind: await_expression
+          stopBy: end
+    # A predicate that reads the accumulator (`if out.len() < 10`) does not
+    # borrow-check as a `.filter()` over the same collect/extend.
+    - not:
+        has:
+          kind: if_expression
+          has:
+            field: condition
+            has:
+              pattern: $VEC
+              stopBy: end
+          stopBy: end
+    # A leading binding that reads the destination (`let n = out.len();`) has
+    # the same borrow problem — the value is not available inside the closure
+    # that `extend`/`collect` is writing through.
+    - not:
+        has:
+          field: body
+          has:
+            kind: let_declaration
+            has:
+              field: value
+              any:
+                - pattern: $VEC
+                - has:
+                    pattern: $VEC
+                    stopBy: end
+constraints:
+  # `if let Some(y) = ..` / `if let Ok(y) = ..` belong to the if-let-*-push-loop
+  # rules, which suggest the better `.filter_map()` rewrite.
+  COND:
+    not:
+      any:
+        - kind: let_condition
+        - kind: let_chain
+  # `map.entry(k).or_default().push(v)` is a grouping loop, not a filter loop
+  # — see [[hashmap-entry-grouping-loop]].
+  VEC:
+    not:
+      kind: call_expression
+  # `out.push(out.len())` cannot become `out.extend(..)`: the closure would
+  # have to read `out` while `extend` holds it mutably borrowed (E0502).
+  EXPR:
+    not:
+      any:
+        - pattern: $VEC
+        - has:
+            pattern: $VEC
+            stopBy: end
+ignores:
+  - "**/tests/**"
+  - "**/benches/**"
+  - "**/examples/**"
+  - "vendor/**"
+  - "target/**"
+  - ".claude/worktrees/**"
+message: |
+  Filter-then-push loop — use `.filter().map().collect()` (or `.filter_map()`).
+note: |
+  Replace:
+    fn keep(x: &i32) -> bool {
+        *x > 0
+    }
+    fn expr(x: i32) -> i32 {
+        x * 2
+    }
+
+    fn doubled(items: Vec<i32>) -> Vec<i32> {
+        let mut out = Vec::new();
+        for x in items {
+            if keep(&x) {
+                out.push(expr(x));
+            }
+        }
+        out
+    }
+  with:
+    fn doubled(items: Vec<i32>) -> Vec<i32> {
+        items.into_iter().filter(|x| keep(x)).map(expr).collect()
+    }
+  `.into_iter()` is not optional when the source is a collection — `Vec` is
+  not an `Iterator`, and `items.filter(..)` fails to compile (E0599). The
+  closure passed to `.filter()` receives `&T`, while the loop body sees `T`.
+
+  When `out` already exists and must keep what it holds:
+    out.extend(items.into_iter().filter(|x| keep(x)).map(expr));
+
+  When the test and the transform are one step, use `.filter_map()`.
+  When an `else` arm pushes into a second vec, use `.partition()`:
+    let (evens, odds): (Vec<_>, Vec<_>) = items.into_iter().partition(|x| x % 2 == 0);
+
+  Keep the loop when it reads the accumulator anywhere — in the predicate
+  (`if out.len() < 10`), in a leading binding (`let n = out.len();`), or in
+  the pushed value (`out.push(out.len())`). None of those borrow-check as a
+  `.filter()` over the same `collect`/`extend`, so the rule stays quiet for
+  all three. Keep it too when the body `.await`s.
+
+  Documented limits: the push must be the only statement inside the `if`
+  (a log line before it silences the rule), and the `if` must be the last
+  statement of the loop body. Statements before the guard are allowed only
+  when they are `let` bindings that do not read the destination — an
+  effectful statement there means the rewrite would drop work, so the rule
+  stays quiet. Severity stays `warning` rather than `hint` even though a
+  custom type with an inherent `push` can match: the shape this rule reports
+  is the one that most often hides a dropped element, and the `VEC`
+  constraint already removes the `map.entry(k).or_default().push(v)` class.

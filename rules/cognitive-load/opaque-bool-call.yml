@@ -1,0 +1,129 @@
+id: opaque-bool-call
+language: rust
+severity: hint
+rule:
+  kind: boolean_literal
+  all:
+    # The bool must be a DIRECT argument (no stopBy). A bool nested deeper under
+    # the argument list is already labelled by whatever encloses it: a struct
+    # field initialiser, a closure return, a vec!/tuple element, a map entry.
+    - inside:
+        kind: arguments
+        all:
+          # Positional ambiguity needs at least two arguments. A single-argument
+          # call reads the flag in its own name (`.create(true)`, `Mutex::new(false)`).
+          # ofRule is load-bearing: a raw nthChild counts comment nodes, so
+          # `only_one(true /* allow overdraft */)` would look like two arguments.
+          - has:
+              nthChild:
+                position: 2
+                ofRule:
+                  not:
+                    any:
+                      - kind: line_comment
+                      - kind: block_comment
+          # Callee allowlist. Two families: wrappers/atomic-container writes
+          # where the bool IS the datum, and self-labeling setters whose name
+          # already says what the flag means (`set_enabled(id, true)`).
+          # NOTE: this regex must stay on ONE line. A folded YAML scalar would
+          # fold the line breaks into spaces INSIDE the alternation and break it.
+          - inside:
+              kind: call_expression
+              not:
+                has:
+                  field: function
+                  regex: '(^|\.|::)(Some|Ok|Err|then|then_some|unwrap_or|unwrap_or_else|unwrap_or_default|map_or|map_or_else|is_some_and|is_ok_and|filter|fold|try_fold|store|swap|set|insert|replace|fetch_or|fetch_and|fetch_xor|compare_exchange|compare_exchange_weak|(?:set|with|enable|disable|allow|deny)_[A-Za-z0-9_]+)(::<.*>)?$'
+    # Inline unit tests are not production reading load.
+    - not:
+        inside:
+          stopBy: end
+          kind: mod_item
+          follows:
+            stopBy:
+              not:
+                kind: attribute_item
+            kind: attribute_item
+            regex: "cfg\\(test\\)"
+ignores:
+  - "**/tests/**"
+  - "**/benches/**"
+  - "**/examples/**"
+  - "vendor/**"
+  - "target/**"
+  - ".claude/worktrees/**"
+  - "**/generated/**"
+  - "**/*.pb.rs"
+message: >-
+  Bare boolean literal in a multi-argument call whose callee name does not
+  explain the flag; the reader cannot tell what `true`/`false` means without
+  opening the callee. Prefer a two-variant enum read at the call site (e.g.
+  `Overdraft::Allow`, `Notify::Skip`) or a self-describing API.
+note: |
+  A named enum variant is self-descriptive; a bare bool forces the reader to
+  memorize positional argument meaning (extraneous cognitive load).
+
+  BEFORE:
+    fn transfer(
+        from: &Account,
+        to: &Account,
+        amount: i64,
+        allow_overdraft: bool,
+        notify: bool,
+    ) -> bool {
+        let covered = allow_overdraft || from.balance >= amount;
+        if covered && notify {
+            send_receipt(to);
+        }
+        covered && !to.frozen
+    }
+
+    fn run(from: &Account, to: &Account) -> bool {
+        transfer(from, to, 100, true, false)
+    }
+
+  AFTER (same arity, same return value, same `send_receipt` side effect for every
+  input — only the two flag parameters change type):
+    #[derive(Clone, Copy)]
+    enum Overdraft { Allow, Forbid }
+    #[derive(Clone, Copy)]
+    enum Notify { Send, Skip }
+
+    fn transfer(
+        from: &Account,
+        to: &Account,
+        amount: i64,
+        overdraft: Overdraft,
+        notify: Notify,
+    ) -> bool {
+        let covered = matches!(overdraft, Overdraft::Allow) || from.balance >= amount;
+        if covered && matches!(notify, Notify::Send) {
+            send_receipt(to);
+        }
+        covered && !to.frozen
+    }
+
+    fn run(from: &Account, to: &Account) -> bool {
+        transfer(from, to, 100, Overdraft::Allow, Notify::Skip)
+    }
+
+  WHY THIS STAYS AT `hint`: sometimes a bool argument genuinely IS the value being
+  passed, not a mode flag, and the rule cannot tell the difference. Two idiomatic
+  shapes still slip through the filters below. Read the hits; escalate to
+  `warning` per project once your codebase is clean, not before.
+
+  Documented limits (deliberate, not bugs):
+    - Only DIRECT arguments count. `run(Config { verbose: true })`, `.map(|_| true)`,
+      `takes(vec![true, false])` and `HashMap::from([("a", true)])` are silent —
+      the field name, closure, or collection already labels the bool.
+    - Single-argument calls are exempt, so builder setters (`.read(true)`,
+      `.truncate(false)`) and `Mutex::new(false)` / `AtomicBool::new(true)` are
+      silent. `Client::new(true, false)` is NOT exempt and does fire.
+    - Atomic and container writes where the bool is the datum are allowlisted
+      (`store`, `swap`, `set`, `insert`, `replace`, `fetch_*`, `compare_exchange*`).
+    - Self-labeling setters are allowlisted: `set_*`, `with_*`, `enable_*`,
+      `disable_*`, `allow_*`, `deny_*`. `set_enabled(user_id, true)` already
+      names the flag in the callee, so there is nothing for the reader to look up.
+    - Macros are out of scope by construction: `assert_eq!(x, true)` parses as a
+      token tree, not a call, so no allowlist entry is needed or possible.
+    - `#[cfg(test)] mod ...` is skipped in any attribute order, but only when the
+      `#[cfg(test)]` sits in the attribute run directly above the `mod`.

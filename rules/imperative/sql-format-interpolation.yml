@@ -1,0 +1,78 @@
+id: sql-format-interpolation
+language: rust
+severity: warning
+rule:
+  kind: macro_invocation
+  all:
+    - has:
+        field: macro
+        regex: '^(format|write|writeln)$'
+    # Looks like SQL: the literal OPENS with a statement keyword (anchoring on
+    # the quote keeps prose that merely contains the word "select" out), and a
+    # clause keyword appears somewhere after it.
+    - regex: '(?i)"[\s\\]*(SELECT|INSERT +INTO|UPDATE|DELETE +FROM|WITH|CREATE +TABLE|DROP +TABLE|ALTER +TABLE|TRUNCATE)\b'
+    - regex: '(?i)\b(FROM|WHERE|VALUES|SET|JOIN|INTO|ORDER +BY|GROUP +BY)\b'
+    # A runtime value is spliced in. A lower-case inline capture ({user_id}),
+    # a positional hole ({}) or an indexed hole ({0}) all name a binding.
+    # SCREAMING_CASE captures ({MEAL_FIELDS}) are compile-time const fragments
+    # and are excluded: they cannot carry attacker input.
+    - regex: '\{(\}|[0-9]|[a-z_][A-Za-z0-9_]*[:}])'
+ignores:
+  - "**/tests/**"
+  - "**/benches/**"
+  - "**/examples/**"
+  - "**/migrations/**"
+  - "vendor/**"
+  - ".claude/worktrees/**"
+  - "target/**"
+message: |
+  SQL text assembled with `format!` and a runtime value. Anything that reaches
+  the interpolated binding becomes SQL, so a single quote in user input rewrites
+  the statement. Bind the value as a parameter instead (numbered placeholders on
+  Postgres, `?` on SQLite/MySQL) and let the driver escape it.
+note: |
+  Postgres bind placeholders are written $1, $2, ... in the examples below.
+
+  Const fragments in SCREAMING_CASE (`format!("SELECT {MEAL_FIELDS} FROM t")`)
+  are deliberately NOT flagged: a `const &str` cannot carry request data.
+
+  BEFORE (`kind` and `limit` are spliced straight into the statement):
+    async fn by_kind(tx: &mut Tx, kind: &str, limit: i64) -> Result<Vec<MealRow>, Error> {
+        let sql = format!(
+            "SELECT id, name FROM coach_meals WHERE meal_type = '{kind}' LIMIT {limit}"
+        );
+        sqlx::query_as(&sql).fetch_all(tx.as_mut()).await
+    }
+
+  AFTER (same signature, same rows in the same order, same error type; the
+  driver escapes the values instead of the string concatenation deciding what
+  is SQL):
+    async fn by_kind(tx: &mut Tx, kind: &str, limit: i64) -> Result<Vec<MealRow>, Error> {
+        sqlx::query_as("SELECT id, name FROM coach_meals WHERE meal_type = $1 LIMIT $2")
+            .bind(kind)
+            .bind(limit)
+            .fetch_all(tx.as_mut())
+            .await
+    }
+
+  When the dynamic part is genuinely an identifier (a table or column name)
+  parameters cannot help. Whitelist it instead of interpolating the raw string:
+    const SORTABLE: &[&str] = &["logged_at", "calories"];
+    let col = SORTABLE
+        .iter()
+        .find(|c| **c == requested)
+        .ok_or(Error::BadSortColumn)?;
+    let sql = format!("SELECT {MEAL_FIELDS} FROM coach_meals ORDER BY {col}");
+  `col` is now one of two fixed literals, so the statement text is again
+  closed over a finite, audited set. The rule cannot see that whitelist, so
+  suppress it on that one line:
+    // ast-grep-ignore: sql-format-interpolation
+    let sql = format!("SELECT {MEAL_FIELDS} FROM coach_meals ORDER BY {col}");
+
+  Documented limits: `write!` / `writeln!` building a statement into a buffer
+  are matched on the same terms as `format!`, but string concatenation that
+  never goes through a macro (`sql.push_str(&kind)`, `"SELECT ".to_owned() + k`)
+  is invisible to this rule. The SQL sniff is textual over the whole macro
+  invocation, so a `format!` whose literal opens with a statement keyword fires
+  even when the only interpolated hole sits in a different argument — read the
+  hit before suppressing it.

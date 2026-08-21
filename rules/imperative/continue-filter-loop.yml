@@ -1,0 +1,163 @@
+id: continue-filter-loop
+language: rust
+severity: hint
+rule:
+  all:
+    # The `if !$COND { continue; }` spelling is already covered: `$COND` binds
+    # the whole unary expression. Only the semicolon-less `continue` needs a
+    # second alternative.
+    #
+    # The guard must be the FIRST statement of the body, or be preceded by
+    # exactly one pure `let` binding. A `$$$HEAD` wildcard here swept up loops
+    # whose leading statements are effectful (`tick(&x); if bad(&x) { continue; }`)
+    # — `.filter()` would drop that work.
+    - any:
+        - pattern: |
+            for $X in $ITER {
+              if $COND {
+                continue;
+              }
+              $$$REST
+            }
+        - pattern: |
+            for $X in $ITER {
+              if $COND {
+                continue
+              }
+              $$$REST
+            }
+        - pattern: |
+            for $X in $ITER {
+              let $BIND = $BOUND;
+              if $COND {
+                continue;
+              }
+              $$$REST
+            }
+        - pattern: |
+            for $X in $ITER {
+              let $BIND = $BOUND;
+              if $COND {
+                continue
+              }
+              $$$REST
+            }
+    # Nothing after the guard means there is nothing to turn into a combinator.
+    - not:
+        has:
+          field: body
+          has:
+            kind: expression_statement
+            nthChild:
+              position: 1
+              reverse: true
+            has:
+              kind: continue_expression
+              stopBy: end
+    # `continue 'outer` exits a DIFFERENT loop — `.filter()` here would be wrong.
+    - not:
+        has:
+          kind: continue_expression
+          has:
+            kind: label
+          stopBy: end
+    # `if cond { continue; } else { work(); }` — `.filter()` would drop `work()`.
+    - not:
+        has:
+          kind: if_expression
+          all:
+            - has:
+                kind: continue_expression
+                stopBy: end
+            - has:
+                kind: else_clause
+          stopBy: end
+    # `?`, `break`, `return`, `yield` and `.await` are control flow, not
+    # filtering. A `return` cannot escape the `.filter()` closure — an iterator
+    # closure returns from itself, never from the enclosing function.
+    - not:
+        has:
+          any:
+            - kind: try_expression
+            - kind: break_expression
+            - kind: return_expression
+            - kind: yield_expression
+            - kind: await_expression
+          stopBy: end
+constraints:
+  # `if let Some(y) = f(x) { continue; }` is a different refactor.
+  COND:
+    not:
+      any:
+        - kind: let_condition
+        - kind: let_chain
+  # `for mut x in items` hands the body an owned, mutable binding; `.filter()`
+  # only ever sees `&Item`, so a mutating predicate would not compile.
+  # Destructuring patterns are fine — only `mut_pattern` is excluded here.
+  X:
+    kind: identifier
+ignores:
+  - "**/tests/**"
+  - "**/benches/**"
+  - "**/examples/**"
+  - "vendor/**"
+  - "target/**"
+  - ".claude/worktrees/**"
+message: |
+  Guard-and-`continue` loop — pull the predicate into `.filter()` upstream.
+note: |
+  Replace:
+    fn keep(x: &i32) -> bool {
+        *x > 0
+    }
+    fn f(x: i32) -> i32 {
+        x * 2
+    }
+
+    fn doubled(items: Vec<i32>) -> Vec<i32> {
+        let mut out = Vec::new();
+        for x in items {
+            if !keep(&x) {
+                continue;
+            }
+            out.push(f(x));
+        }
+        out
+    }
+  with:
+    fn doubled(items: Vec<i32>) -> Vec<i32> {
+        items.into_iter().filter(|x| keep(x)).map(|x| f(x)).collect()
+    }
+  `.into_iter()` is not optional when the source is a collection — `Vec` is
+  not an `Iterator`, and `items.filter(..)` fails to compile (E0599). The
+  closure passed to `.filter()` receives `&T`, while the loop body sees `T`.
+
+  When `out` already exists and must keep what it holds:
+    out.extend(items.into_iter().filter(|x| keep(x)).map(|x| f(x)));
+
+  The early-continue is the imperative form of `filter`. Once the guard is
+  gone, the remaining body often collapses to `map`, `for_each`, or another
+  combinator. The inverse guard (`if cond { continue; }`) flips to
+  `.filter(|x| !cond)`.
+
+  One leading `let` binding is allowed and moves into the chain —
+  `let y = x * 2; if !keep(&y) { continue; }` becomes
+  `.map(|x| x * 2).filter(|y| keep(y))`.
+
+  Documented limits:
+    - A labeled loop (`'outer: for x in ..`) never fires, even when its own
+      guard uses a bare `continue`: the label is a child of the for-expression
+      and the `for $X in $ITER` pattern cannot reach past it.
+    - The guard must be the loop's first statement, or be preceded by exactly
+      one `let` binding. Any other leading statement (`tick(&x);`) means the
+      rewrite would drop work that ran for every element, so the rule stays
+      quiet rather than guessing which leading statements are pure.
+    - A loop whose body contains `?`, `break`, `return`, `yield` or `.await`
+      anywhere is skipped, including when those sit inside a nested loop that
+      could be left alone. `return` in particular has no `.filter()` form: a
+      closure returns from itself, not from the enclosing function.
+    - `for mut x in ..` is skipped — `.filter()` receives `&Item`, so a body
+      that mutates its binding has no closure equivalent.
+    - `if let` / let-chain guards are skipped; those are a different rewrite.
+    - Hint-only: in a scan of ~90k LOC of real code every hit was a long loop
+      body where the guard-and-continue read better than a combinator chain.

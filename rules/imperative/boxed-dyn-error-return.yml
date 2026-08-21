@@ -1,0 +1,98 @@
+id: boxed-dyn-error-return
+language: rust
+severity: hint
+rule:
+  kind: function_item
+  has:
+    field: return_type
+    has:
+      stopBy: end
+      # Must be BOXED. `fn source(&self) -> Option<&(dyn Error + 'static)>` is
+      # the required signature of `std::error::Error::source` and is not a smell.
+      kind: generic_type
+      all:
+        - has:
+            field: type
+            regex: '^Box$'
+        - has:
+            stopBy: end
+            kind: dynamic_type
+            has:
+              field: trait
+              stopBy: end
+              any:
+                - kind: type_identifier
+                  regex: '^Error$'
+                - kind: scoped_type_identifier
+                  regex: '(std::)?error::Error$'
+ignores:
+  - "**/tests/**"
+  - "**/benches/**"
+  - "**/examples/**"
+  - "**/build.rs"
+  - "vendor/**"
+  - ".claude/worktrees/**"
+  - "target/**"
+message: |
+  `Box<dyn Error>` erases the error type at the API boundary. Callers cannot
+  `match` on what went wrong, cannot add a `From` impl, and cannot recover
+  selectively — the only options left are print-and-die or blind retry. Define
+  a `thiserror` enum for this module (or use `anyhow::Error` if the caller
+  really is only going to report it).
+note: |
+  BEFORE (every failure collapses into one opaque box):
+    fn signed_tx_to_psbt(new: Psbt, mut psbt: Psbt) -> Result<Psbt, Box<dyn std::error::Error>> {
+        if new.inputs.len() != psbt.inputs.len() {
+            return Err(format!(
+                "input count mismatch: {} vs {}",
+                psbt.inputs.len(),
+                new.inputs.len()
+            )
+            .into());
+        }
+        merge(&mut psbt, new)?;
+        Ok(psbt)
+    }
+
+    // caller can only do this:
+    match signed_tx_to_psbt(a, b) {
+        Ok(p) => p,
+        Err(e) => { toast(format!("{e}")); return; }
+    }
+
+  AFTER (same inputs succeed, same inputs fail, same Display text; the error
+  type is the one thing that changes, and that is the point):
+    #[derive(Debug, thiserror::Error)]
+    pub enum PsbtError {
+        #[error("input count mismatch: {expected} vs {actual}")]
+        InputMismatch { expected: usize, actual: usize },
+        #[error("merge failed")]
+        Merge(#[source] bdk::Error),
+    }
+
+    fn signed_tx_to_psbt(new: Psbt, mut psbt: Psbt) -> Result<Psbt, PsbtError> {
+        if new.inputs.len() != psbt.inputs.len() {
+            return Err(PsbtError::InputMismatch {
+                expected: psbt.inputs.len(),
+                actual: new.inputs.len(),
+            });
+        }
+        merge(&mut psbt, new).map_err(PsbtError::Merge)?;
+        Ok(psbt)
+    }
+
+    // caller can now recover selectively:
+    match signed_tx_to_psbt(a, b) {
+        Ok(p) => p,
+        Err(PsbtError::InputMismatch { .. }) => resync_inputs(),
+        Err(e) => { toast(format!("{e}")); return; }
+    }
+  `thiserror` derives `Display` and `Error`, so `format!("{e}")` renders the
+  same string as before and `?` into a `Box<dyn Error>` at the top of the stack
+  still compiles — nothing downstream breaks, the type just stops being opaque.
+
+  Documented limits: the rule requires the `dyn Error` to sit inside a `Box`,
+  which is what keeps `fn source(&self) -> Option<&(dyn Error + 'static)>` —
+  the mandatory signature of `std::error::Error::source` — from firing. A type
+  alias (`type BoxError = Box<dyn Error>; fn f() -> Result<T, BoxError>`) hides
+  the `Box` from the syntax and is not matched.

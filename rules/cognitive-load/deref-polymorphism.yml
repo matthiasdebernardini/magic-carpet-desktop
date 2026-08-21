@@ -1,0 +1,75 @@
+id: deref-polymorphism
+language: rust
+severity: hint
+rule:
+  all:
+    - kind: impl_item
+    # `Deref` only. A valid `DerefMut` impl requires `Deref` on the same type,
+    # so matching both reported every mutable wrapper twice for one decision.
+    # The leading `(?:::)?` catches the absolute path `::std::ops::Deref`.
+    - has:
+        field: trait
+        regex: '^(?:::)?(?:(?:std|core)::ops::|ops::)?Deref$'
+    # Skip real type/const generics (usually a genuine smart pointer), but keep
+    # lifetime-only impls: `impl<'a> Deref for Session<'a>` is the textbook
+    # borrow-holding domain wrapper.
+    - not:
+        has:
+          field: type_parameters
+          has:
+            any:
+              - kind: type_parameter
+              - kind: const_parameter
+ignores:
+  - "**/tests/**"
+  - "**/benches/**"
+  - "**/examples/**"
+  - "vendor/**"
+  - "target/**"
+  - ".claude/worktrees/**"
+  - "**/generated/**"
+  - "**/*.pb.rs"
+message: "Deref on a domain type fakes inheritance and hides which methods actually belong to the type. Prefer explicit composition: hold the inner value in a field and forward only the methods you need."
+note: |
+  Deref-polymorphism makes readers chase methods that are not declared on the
+  type (Admin "inherits" User's methods via deref). Legit newtype / smart-pointer
+  Deref is fine, so treat this as a review trigger, not a hard error.
+
+  BEFORE (fake inheritance — every User method is reachable on Admin, and
+  `&Admin` coerces to `&User`, whether or not that was intended). `DerefMut` is
+  shown too, because `admin.freeze_account()` needs `&mut User`, so it is only
+  reachable through deref when BOTH impls exist:
+    struct Admin { user: User }
+    impl Deref for Admin {
+        type Target = User;
+        fn deref(&self) -> &User { &self.user }
+    }
+    impl DerefMut for Admin {
+        fn deref_mut(&mut self) -> &mut User { &mut self.user }
+    }
+
+  AFTER (explicit composition — the same two operations, now declared on Admin):
+    struct Admin { user: User }
+    impl Admin {
+        fn kyc_verified(&self) -> bool { self.user.kyc_verified }
+        fn freeze_account(&mut self) { self.user.freeze_account() }
+    }
+
+  Forwarded calls preserve their computation; removing all other method
+  resolution and coercion is an intentional API change. AFTER drops deref
+  coercion, so `&Admin` no longer passes where `&User` is expected and any User
+  method you did not forward stops compiling. Every such error is a place where
+  a reader could not have told which type owned the method. Forward the ones you
+  meant to expose; delete the calls you did not. If you need the coercion (Admin
+  really is a pointer to a User), keep the Deref impl and suppress the hint.
+
+  Documented limits (deliberate, not bugs):
+    - Only `Deref` is matched, not `DerefMut`. A correct `DerefMut` impl requires
+      `Deref` on the same type, so matching both reported one design decision
+      twice. Fixing the `Deref` hit means removing the `DerefMut` impl with it.
+    - The trait is matched textually, so an aliased import
+      (`use std::ops::Deref as D; impl D for Admin`) evades the rule.
+    - Impls with type or const generics (`impl<T> Deref for Wrapper<T>`,
+      `impl<const N: usize> Deref for Arr<N>`) are skipped on purpose: a generic
+      wrapper is usually a real smart pointer. Lifetime-only impls
+      (`impl<'a> Deref for Session<'a>`) ARE checked.

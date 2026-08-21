@@ -1,0 +1,126 @@
+id: nested-match-pyramid
+language: rust
+severity: hint
+rule:
+  all:
+    - kind: match_expression
+    - has:
+        field: body
+        kind: match_block
+        has:
+          kind: match_arm
+          # Subtree search, not `field: value`. Requiring the inner match to BE
+          # the arm's value meant the rule only fired on one-line expression
+          # arms — i.e. almost never, since rustfmt writes a real pyramid with
+          # block arms. Stop at closures, nested fns and async blocks so a
+          # 2-level match inside an iterator adapter or a spawned future does
+          # not read as a 3-deep pyramid.
+          has:
+            stopBy:
+              any:
+                - kind: closure_expression
+                - kind: function_item
+                - kind: async_block
+            kind: match_expression
+            has:
+              field: body
+              kind: match_block
+              has:
+                kind: match_arm
+                has:
+                  stopBy:
+                    any:
+                      - kind: closure_expression
+                      - kind: function_item
+                      - kind: async_block
+                  kind: match_expression
+    # Report the TOPMOST match of a pyramid only; without this a 4-deep nest
+    # emits two findings for one shape. The walk stops at execution boundaries,
+    # so a pyramid living inside a closure is still reported on its own.
+    - not:
+        inside:
+          stopBy:
+            any:
+              - kind: closure_expression
+              - kind: function_item
+              - kind: async_block
+          kind: match_expression
+    # Inline unit tests are not production reading load.
+    - not:
+        inside:
+          stopBy: end
+          kind: mod_item
+          follows:
+            stopBy:
+              not:
+                kind: attribute_item
+            kind: attribute_item
+            regex: "cfg\\(test\\)"
+ignores:
+  - "**/tests/**"
+  - "**/benches/**"
+  - "**/examples/**"
+  - "vendor/**"
+  - "target/**"
+  - ".claude/worktrees/**"
+  - "**/generated/**"
+  - "**/*.pb.rs"
+message: >-
+  Three match expressions are nested in one execution scope, often an
+  Option/Result pyramid. Flatten it with `?`, let-else, and_then/map or early
+  returns when that applies; keep deliberate state-machine nesting when it reads
+  more clearly.
+note: |
+  BEFORE (3-deep match pyramid — the reader must hold every arm in their head):
+    fn debit(
+        accounts: &HashMap<u64, Account>,
+        id: u64,
+        amount: u64,
+        kyc: &Kyc,
+    ) -> Result<u64, Error> {
+        match accounts.get(&id) {
+            Some(account) => match account.balance.checked_sub(amount) {
+                Some(new_balance) => match kyc.verify(&account.user) {
+                    Ok(()) => Ok(new_balance),
+                    Err(e) => Err(e),
+                },
+                None => Err(Error::Insufficient),
+            },
+            None => Err(Error::NoAccount),
+        }
+    }
+
+  AFTER (flat — same signature, and every input yields the same Result, including
+  the same `kyc.verify` error passed straight through by `?`):
+    fn debit(
+        accounts: &HashMap<u64, Account>,
+        id: u64,
+        amount: u64,
+        kyc: &Kyc,
+    ) -> Result<u64, Error> {
+        let account = accounts.get(&id).ok_or(Error::NoAccount)?;
+        let new_balance = account.balance.checked_sub(amount).ok_or(Error::Insufficient)?;
+        kyc.verify(&account.user)?;
+        Ok(new_balance)
+    }
+
+  The ordering of the checks is preserved, which matters: `?` short-circuits at
+  the first failure exactly where the pyramid's `None`/`Err` arms did.
+
+  Documented limits (deliberate, not bugs):
+    - `match` only. A 3-deep `if let` pyramid is NOT reported here, and
+      `deeply-nested-if` skips `let` conditions too, so nothing in this rule set
+      covers it. Flatten `if let` chains with `?`, `ok_or`, or `let ... else` on
+      your own recognizance.
+    - The walk stops at closures, nested `fn` items and `async` blocks, so
+      `match x { Some(_) => ys.iter().map(|y| match y { .. => match z { .. } }).sum(), .. }`
+      is silent — the adapter body is a separate reasoning scope.
+    - Only the TOPMOST match of a pyramid is reported, so a 4-deep nest gives one
+      finding, not two. A separate pyramid inside a closure is reported on its
+      own, because the walk up stops at the closure.
+    - Not every nested match is an Option/Result pyramid. State machines and
+      protocol decoders nest legitimately; read the hit before flattening.
+    - Nesting through the `else`-like arms counts the same as through the happy
+      arm; the rule measures depth, not which branch you took.
+    - `#[cfg(test)] mod ...` is skipped in any attribute order, but only when the
+      `#[cfg(test)]` sits in the attribute run directly above the `mod`.

@@ -1,0 +1,129 @@
+id: for-range-len
+language: rust
+severity: hint
+rule:
+  # One range-shaped `has` covers every `$START..$V.len() $OP $N` spelling,
+  # inclusive or not. The constraints must stay NESTED inside each `all:` —
+  # `any:` does not backtrack, so a hoisted top-level `constraints:` block
+  # makes the second alternative unreachable.
+  any:
+    - all:
+        - pattern: |
+            for $I in $RANGE {
+              $$$
+            }
+        - has:
+            field: value
+            kind: range_expression
+            has:
+              pattern: $V.len()
+              stopBy: end
+        - has:
+            pattern: $V[$I]
+            stopBy: end
+        # An adjacent-index dependency (`v[i - 1]`, `v[i + 1]`) has no iterator
+        # form: the borrow checker forbids reading one element while writing
+        # another through the same iterator. `windows(2)` covers only the
+        # read-only two-element case, so the loop stays.
+        - not:
+            has:
+              any:
+                - pattern: $V[$I - $N]
+                - pattern: $V[$I + $N]
+              stopBy: end
+    - all:
+        - pattern: |
+            for $I in ($REV).rev() {
+              $$$
+            }
+        - has:
+            field: value
+            has:
+              kind: range_expression
+              has:
+                pattern: $V.len()
+                stopBy: end
+              stopBy: end
+            stopBy: end
+        - has:
+            pattern: $V[$I]
+            stopBy: end
+        - not:
+            has:
+              any:
+                - pattern: $V[$I - $N]
+                - pattern: $V[$I + $N]
+              stopBy: end
+ignores:
+  - "**/tests/**"
+  - "**/benches/**"
+  - "**/examples/**"
+  - "vendor/**"
+  - "target/**"
+  - ".claude/worktrees/**"
+message: |
+  Index-based iteration — use an iterator instead of a `..v.len()` range.
+note: |
+  Replace:
+    fn sum(v: &[i32]) -> i32 {
+        let mut total = 0;
+        for i in 0..v.len() {
+            total += v[i];
+        }
+        total
+    }
+  with:
+    fn sum(v: &[i32]) -> i32 {
+        let mut total = 0;
+        for x in v {
+            total += *x;
+        }
+        total
+    }
+
+  The AFTER above will in turn draw a mut-fold-accumulator hint, which points
+  at `v.iter().sum()`. That is the next step of the same cleanup, not a
+  contradiction.
+
+  Other shapes:
+    for (i, x) in v.iter().enumerate() { .. }    — when you still need `i`
+    for x in v.iter_mut() { .. }                 — when you mutate in place
+    for x in v.iter().rev() { .. }               — for `(0..v.len()).rev()`
+    for (i, x) in v.iter().enumerate().rev() { .. }
+    for x in v.iter().skip(start) { .. }         — for `start..v.len()`
+    for (i, x) in v.iter().enumerate().skip(start) { .. }
+    for w in v.windows(2) { .. w[0], w[1] .. }   — for `0..v.len() - 1`
+    for w in v.chunks(n) { .. }                  — for chunked passes
+
+  Use `.skip(start)`, not `&v[start..]`, for the offset form. They differ on
+  the out-of-range input: `for i in start..v.len()` runs zero iterations when
+  `start > v.len()`, and so does `.skip(start)`, but `&v[start..]` panics
+  with "range start index out of range". That is a behavior change hiding in
+  what looks like a spelling change.
+
+  The `windows`/`chunks` rewrites CHANGE BEHAVIOR, in your favour: on an
+  empty slice `0..v.len() - 1` panics with "attempt to subtract with
+  overflow" (usize underflow), while `v.windows(2)` simply yields nothing.
+  If some caller depends on that panic, keep the range.
+
+  Keep the index when it is genuinely needed:
+    - indexing two or more slices at once — reach for zip instead:
+        for ((c, a), b) in c.iter_mut().zip(a).zip(b) { *c = a + b; }
+      or `itertools::izip!(&mut c, a, b)`
+    - nested pairwise passes (`for j in (i + 1)..v.len()`) — there is no clean
+      iterator form; `v.iter().enumerate().flat_map(..)` reads worse. Keep it.
+    - reading `v[i - 1]` while writing `v[i]` — the borrow checker forbids the
+      iterator form outright. Keep the loop, or use `v.iter_mut().scan(..)`.
+
+  Documented limits: the rule only fires when the loop body indexes the same
+  value with the loop variable (`v[i]`) and never indexes a neighbour of it.
+  A body containing `v[i - 1]` or `v[i + 1]` is skipped outright — those are
+  the index algorithms the list above tells you to keep, and reporting them
+  produced the majority of this rule's real-world false positives. Types
+  whose only accessor is index-shaped (`archive.by_index(i)`, `v.get(i)`) are
+  skipped deliberately — they have no iterator to switch to. `for _ in
+  0..v.len()` never fires, since `_` is not a binding.
+
+  Hint-only: clippy::needless_range_loop (style, default-on) already covers
+  most of this and runs earlier in the same pre-commit hook, and what it
+  misses is usually a deliberate index algorithm.

@@ -1,0 +1,144 @@
+id: error-printed-to-stdout
+language: rust
+severity: warning
+rule:
+  kind: macro_invocation
+  all:
+    - has:
+        field: macro
+        regex: '^println$'
+    - any:
+        # `match op() { Err(e) => { println!(...) } }`
+        - inside:
+            stopBy: end
+            kind: match_arm
+            has:
+              field: pattern
+              stopBy: end
+              kind: tuple_struct_pattern
+              has:
+                field: type
+                regex: '^Err$'
+        # `if let Err(e) = op() { println!(...) }`
+        - inside:
+            stopBy: end
+            kind: if_expression
+            has:
+              field: condition
+              kind: let_condition
+              has:
+                field: pattern
+                stopBy: end
+                kind: tuple_struct_pattern
+                has:
+                  field: type
+                  regex: '^Err$'
+        # `op().unwrap_or_else(|e| { println!(...) })`
+        - inside:
+            stopBy: end
+            kind: call_expression
+            has:
+              field: function
+              kind: field_expression
+              has:
+                field: field
+                regex: '^(unwrap_or_else|map_err|inspect_err|or_else)$'
+    # Skip inline `#[cfg(test)] mod tests` (also cfg(all(test, ..)) /
+    # cfg(any(test, ..))), tolerating one extra attribute or a comment between
+    # the attribute and the mod. Deliberately does NOT match cfg(not(test)),
+    # which gates production code.
+    - not:
+        inside:
+          stopBy: end
+          kind: mod_item
+          follows:
+            any:
+              - kind: attribute_item
+                regex: "cfg\\((?:(?:all|any)\\()?\\s*test\\s*[,)]"
+              - kind: attribute_item
+                follows:
+                  kind: attribute_item
+                  regex: "cfg\\((?:(?:all|any)\\()?\\s*test\\s*[,)]"
+              - kind: line_comment
+                follows:
+                  kind: attribute_item
+                  regex: "cfg\\((?:(?:all|any)\\()?\\s*test\\s*[,)]"
+              - kind: block_comment
+                follows:
+                  kind: attribute_item
+                  regex: "cfg\\((?:(?:all|any)\\()?\\s*test\\s*[,)]"
+ignores:
+  - "**/tests/**"
+  - "**/benches/**"
+  - "**/examples/**"
+  - "vendor/**"
+  - ".claude/worktrees/**"
+  - "target/**"
+message: |
+  Error reported with `println!` — it goes to stdout, where it corrupts piped
+  output, cannot be filtered by level, carries no span/context, and is invisible
+  to log aggregation. Return the error to the caller; if this really is the top
+  of the stack, log it (`tracing::error!`) or write to stderr.
+note: |
+  For an agent-native CLI this is worse than untidy: stdout is the machine-readable
+  channel, so a diagnostic line makes the JSON envelope unparseable.
+
+  BEFORE (the cause lands on stdout, then the failure is downgraded to None):
+    pub fn read_file_bytes(path: &str) -> Option<Vec<u8>> {
+        let mut file = match File::open(path) {
+            Ok(f) => f,
+            Err(e) => {
+                println!("Failed to read aoit file: {}", e);
+                return None;
+            }
+        };
+        let mut contents = Vec::new();
+        if let Err(e) = file.read_to_end(&mut contents) {
+            println!("Failed to read aoit as bytes: {}", e);
+            return None;
+        }
+        Some(contents)
+    }
+
+  AFTER (same signature, same return value for every input; the diagnostic
+  moves off stdout, which is the whole point):
+    pub fn read_file_bytes(path: &str) -> Option<Vec<u8>> {
+        let mut file = match File::open(path) {
+            Ok(f) => f,
+            Err(e) => {
+                tracing::error!(%e, path, "failed to read aoit file");
+                return None;
+            }
+        };
+        let mut contents = Vec::new();
+        if let Err(e) = file.read_to_end(&mut contents) {
+            tracing::error!(%e, path, "failed to read aoit as bytes");
+            return None;
+        }
+        Some(contents)
+    }
+
+  Better still, once you are willing to touch the signature — hand the failure
+  back instead of deciding for the caller:
+    pub fn read_file_bytes(path: &str) -> Result<Vec<u8>, io::Error> {
+        let mut file = File::open(path)?;
+        let mut contents = Vec::new();
+        file.read_to_end(&mut contents)?;
+        Ok(contents)
+    }
+
+    // at the top of the stack, once:
+    if let Err(e) = read_file_bytes(path) {
+        tracing::error!(%e, path, "failed to read aoit file");
+    }
+  That second step DOES change the signature: callers that only wanted presence
+  write `read_file_bytes(path).ok()`, and in exchange the reason survives as a
+  value instead of being printed and dropped.
+
+  Documented limits: the `#[cfg(test)]` exclusion tolerates ONE comment or
+  extra attribute between `#[cfg(test)]` and `mod tests`; two or more defeat it
+  and the rule fires inside that module. `eprintln!` is deliberately not
+  matched — stderr is an acceptable channel for a top-level diagnostic — and
+  neither is a `println!` reached through a helper (`fn warn(msg: &str) {
+  println!(...) }` called from an `Err` arm), because the call site is what the
+  rule can see.

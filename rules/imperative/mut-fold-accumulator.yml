@@ -1,0 +1,120 @@
+id: mut-fold-accumulator
+language: rust
+severity: hint
+rule:
+  all:
+    - kind: expression_statement
+    - any:
+        - has:
+            pattern: |
+              for $X in $ITER {
+                $ACC += $RHS;
+              }
+        - has:
+            pattern: |
+              for $X in $ITER {
+                $ACC -= $RHS;
+              }
+        - has:
+            pattern: |
+              for $X in $ITER {
+                $ACC *= $RHS;
+              }
+        - has:
+            pattern: |
+              for $X in $ITER {
+                $ACC = $ACC + $RHS;
+              }
+        - has:
+            pattern: |
+              for $X in $ITER {
+                $ACC = $ACC - $RHS;
+              }
+        - has:
+            pattern: |
+              for $X in $ITER {
+                $ACC = $ACC * $RHS;
+              }
+        - has:
+            pattern: |
+              for $X in $ITER {
+                $ACC = $ACC.$OP($$$ARGS);
+              }
+        - has:
+            pattern: |
+              for $X in $ITER {
+                $ACC = $FN($ACC, $$$ARGS);
+              }
+    # Comments between the declaration and the loop are fine; an executable
+    # statement is not. `stopBy: end` crossed arbitrary statements, so a read
+    # or a reassignment of the flag between the two lines still reported, and
+    # the combinator rewrite would have dropped it.
+    - follows:
+        stopBy:
+          not:
+            any:
+              - kind: line_comment
+              - kind: block_comment
+        any:
+          - pattern: let mut $ACC = $INIT;
+          - pattern: "let mut $ACC: $TY = $INIT;"
+constraints:
+  # Without this, `$ACC = $ACC.$OP(..)` matches every builder re-assignment in
+  # a loop (`query = query.bind(..)`, `request = request.header(..)`), which is
+  # method chaining, not accumulation.
+  OP:
+    regex: "^(add|sub|mul|div|rem|pow|min|max|abs_diff|checked_add|checked_sub|checked_mul|checked_div|saturating_add|saturating_sub|saturating_mul|wrapping_add|wrapping_sub|wrapping_mul|and|or|xor|bitand|bitor|bitxor|union|concat|combine|merge)$"
+ignores:
+  - "**/tests/**"
+  - "**/benches/**"
+  - "**/examples/**"
+  - "vendor/**"
+  - "target/**"
+  - ".claude/worktrees/**"
+message: |
+  Mutable accumulator loop — consider `.fold(init, |acc, x| ...)`.
+note: |
+  Replace:
+    fn total(items: Vec<i32>) -> i32 {
+        let mut acc = 0;
+        for x in items {
+            acc += x;
+        }
+        acc
+    }
+  with:
+    fn total(items: Vec<i32>) -> i32 {
+        items.into_iter().fold(0, |mut acc, x| {
+            acc += x;
+            acc
+        })
+    }
+  Same signature, same total, same overflow behaviour — only the spelling
+  changes.
+
+  Keep the `+=` inside the closure rather than writing `|acc, x| acc + x`.
+  They are the same for `i32`, but `AddAssign` and `Add` are separate traits:
+  a type can implement one and not the other (`String += &str` compiles,
+  `String + String` does not), and a type that implements both may implement
+  them differently. `|mut acc, x| { acc += x; acc }` is the mechanical
+  translation of the loop; `acc + x` is a guess about the type.
+
+  Three specializations say it better when they fit:
+    iter.sum()       — acc starts at 0 and you `+= x`  (this example)
+    iter.product()   — acc starts at 1 and you `*= x`
+    iter.count()     — acc starts at 0 and you `+= 1`  (or just `items.len()`)
+  Reach for `fold` when none of them apply.
+
+  Documented limits:
+    - Method-form accumulation (`acc = acc.op(x)`) is only reported for a fixed
+      list of arithmetic and set operators (see the OP constraint). Builder
+      chains like `query = query.bind(..)` re-assign in a loop too, and folding
+      them is not the point, so any other method name is left alone. A fold
+      over a domain-specific method will not be reported.
+    - The `let mut` binding must be the loop's immediate predecessor in the
+      same block. Comments in between are fine; any executable statement is
+      not — a read or a reassignment of the accumulator between the two lines
+      means the fold would not reproduce the loop. An accumulator declared in
+      an outer scope is not reported either.
+    - Hint-only: every hit in a ~90k LOC scan of real code was a builder
+      re-assignment rather than an accumulation.

@@ -1,0 +1,186 @@
+id: stringly-typed-dispatch
+language: rust
+# Hint, not warning: substring classification is often intentionally
+# open-ended, and 3 of the 4 hits in a ~90k LOC scan were classifying a
+# third-party string where no upstream enum can exist.
+severity: hint
+rule:
+  kind: if_expression
+  all:
+    # The bare call may BE the condition, or sit inside a negated/compound one,
+    # so both spellings have to be tried: a child-search alone never tests the
+    # condition node itself.
+    - has:
+        field: condition
+        any:
+          - pattern: $EXPR.contains($LIT)
+          - pattern: $EXPR.starts_with($LIT)
+          - pattern: $EXPR.ends_with($LIT)
+          - has:
+              stopBy: end
+              any:
+                - pattern: $EXPR.contains($LIT)
+                - pattern: $EXPR.starts_with($LIT)
+                - pattern: $EXPR.ends_with($LIT)
+    # Same `$EXPR` in both links. Two DIFFERENT receivers
+    # (`path.contains("api")` then `name.contains("admin")`) are not one
+    # classification chain and no single enum replaces them, so an independent
+    # `$EXPR2` reported a shape the message's advice does not fit.
+    - has:
+        kind: else_clause
+        has:
+          kind: if_expression
+          has:
+            field: condition
+            any:
+              - pattern: $EXPR.contains($LIT2)
+              - pattern: $EXPR.starts_with($LIT2)
+              - pattern: $EXPR.ends_with($LIT2)
+              - has:
+                  stopBy: end
+                  any:
+                    - pattern: $EXPR.contains($LIT2)
+                    - pattern: $EXPR.starts_with($LIT2)
+                    - pattern: $EXPR.ends_with($LIT2)
+    # Report a 3+ branch chain once, at its head: every `else if` link is
+    # itself an if_expression with an else-if after it.
+    - not:
+        inside:
+          stopBy: neighbor
+          kind: else_clause
+    # Escape hatch: the chain has to live somewhere. Anchored on the function's
+    # name FIELD, not its text, so a comment mentioning `fn parse()` does not
+    # exempt the whole function.
+    - not:
+        inside:
+          stopBy: end
+          kind: function_item
+          has:
+            field: name
+            regex: "^(from_str|from_[a-z0-9_]+|parse|parse_[a-z0-9_]+|try_from|classify[a-z0-9_]*|categorize[a-z0-9_]*|detect[a-z0-9_]*|kind_of|[a-z0-9_]+_kind|[a-z0-9_]+_category|map_[a-z0-9_]+_error|[a-z0-9_]+_from_error)$"
+    - not:
+        inside:
+          stopBy: end
+          any:
+            - kind: mod_item
+            - kind: function_item
+            - kind: impl_item
+          follows:
+            stopBy:
+              not:
+                any:
+                  - kind: attribute_item
+                  - kind: line_comment
+                  - kind: block_comment
+            kind: attribute_item
+            regex: "(cfg\\(\\s*test\\b|cfg\\((all|any)\\(\\s*test\\b|,\\s*test\\b|^#\\[\\w*:*\\w*test\\])"
+constraints:
+  # Without this the rule fires on `slice.contains(&id)` and `range.contains(&v)`
+  # chains, which are the opposite of stringly typed.
+  LIT:
+    any:
+      - kind: string_literal
+      - kind: raw_string_literal
+  LIT2:
+    any:
+      - kind: string_literal
+      - kind: raw_string_literal
+  # Classifying a foreign error string (`if err_str.contains("out of fuel")`)
+  # into your own enum is the correct move, not a smell — no enum can exist
+  # upstream of someone else's error text.
+  # Word-bounded, not a bare substring: `(?i)err` also suppressed `current`,
+  # `berry`, `error_free_names` and anything else with those three letters in
+  # it. This matches `err`, `error`, `err_str`, `error_text`, `raw_err`.
+  EXPR:
+    not:
+      regex: "(^|_)err(or)?($|_)"
+ignores:
+  - "**/tests/**"
+  - "**/benches/**"
+  - "**/examples/**"
+  - "**/test_utils.rs"
+  - "vendor/**"
+  - "target/**"
+  - ".claude/worktrees/**"
+message: |
+  Stringly-typed dispatch — a chain of .contains()/.starts_with() checks
+  simulates enum matching with strings. Every caller re-runs the string
+  guessing, and nothing tells you when a case is missing. Parse once into an
+  enum, then match on it.
+note: |
+  Before:
+    #[derive(Debug, PartialEq, Eq)]
+    enum Cost {
+        Low,
+        Mid,
+        High,
+    }
+
+    fn pick(name: &str) -> Cost {
+        if name.contains("gpt") {
+            Cost::Low
+        } else if name.contains("opus") {
+            Cost::High
+        } else {
+            Cost::Mid
+        }
+    }
+  After — same substring semantics, same Cost for every input, the guessing
+  now happens once:
+    #[derive(Debug, PartialEq, Eq)]
+    enum Cost {
+        Low,
+        Mid,
+        High,
+    }
+
+    enum Model {
+        Gpt,
+        Opus,
+        Other,
+    }
+
+    impl Model {
+        /// Substring match, not exact: ids look like "claude-opus-4-20250514".
+        fn from_name(name: &str) -> Self {
+            if name.contains("gpt") {
+                Self::Gpt
+            } else if name.contains("opus") {
+                Self::Opus
+            } else {
+                Self::Other
+            }
+        }
+    }
+
+    fn pick(name: &str) -> Cost {
+        match Model::from_name(name) {
+            Model::Gpt => Cost::Low,
+            Model::Opus => Cost::High,
+            Model::Other => Cost::Mid,
+        }
+    }
+  `impl FromStr` is the wrong home for this one: FromStr implies exact
+  parsing and would stop matching "claude-opus-4-20250514" — a behavior
+  change, not a refactor.
+
+  Documented limits:
+  - The constructor's NAME is the escape hatch. `from_name`, `parse_*`,
+    `classify_*`, `categorize_*`, `detect_*`, `*_kind`, `*_category`,
+    `try_from`, `from_str` are exempt; move the chain into anything else and
+    the rule fires again.
+  - Only the `if / else if` spelling is detected. The guard-clause form —
+    `if name.contains("gpt") { return Cost::Low; }` followed by a second
+    `if` — is the same smell and is NOT reported, which matters because the
+    cognitive-load rules push code toward early returns.
+  - Both links of the chain must test the SAME receiver. `path.contains("api")`
+    followed by `name.contains("admin")` is two unrelated tests, not one
+    classification, and no single enum replaces it — so it is not reported.
+  - Receivers whose name is or contains the WORD `err` / `error`
+    (`err`, `error_str`, `raw_err`) are exempt on purpose: classifying someone
+    else's error text is the correct move, since no enum can exist upstream.
+    The exemption is word-bounded, so `current` and `berry` are reported.
+  - Hint-only: open-ended substring classification is frequently deliberate.
+  - A chain reports once, on its first `if`. An `if` that is itself the `else`
+    of another `if` is skipped, so a nested-but-unrelated chain inside an
+    `else { ... }` block is still reported on its own.

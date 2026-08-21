@@ -1,0 +1,126 @@
+id: map-collect-loop-with-let
+language: rust
+severity: hint
+rule:
+  all:
+    - any:
+        - pattern: |
+            for $X in $ITER {
+              let $Y = $LET_EXPR;
+              $VEC.push($PUSH);
+            }
+        - pattern: |
+            for $X in $ITER {
+              let $Y: $T = $LET_EXPR;
+              $VEC.push($PUSH);
+            }
+    # `.await` and `?` in the body block the suggested rewrite. In a scan of
+    # ~90k LOC every hit of that shape was a false positive.
+    - not:
+        has:
+          stopBy: end
+          any:
+            - kind: await_expression
+            - kind: try_expression
+    # Skip inline `#[cfg(test)] mod tests` (also cfg(all(test, ..)) / cfg(any(test, ..))),
+    # tolerating one extra attribute or a comment between the attribute and the mod.
+    # Deliberately does NOT match cfg(not(test)), which gates production code.
+    - not:
+        inside:
+          stopBy: end
+          kind: mod_item
+          follows:
+            any:
+              - kind: attribute_item
+                regex: "cfg\\((?:(?:all|any)\\()?\\s*test\\s*[,)]"
+              - kind: attribute_item
+                follows:
+                  kind: attribute_item
+                  regex: "cfg\\((?:(?:all|any)\\()?\\s*test\\s*[,)]"
+              - kind: line_comment
+                follows:
+                  kind: attribute_item
+                  regex: "cfg\\((?:(?:all|any)\\()?\\s*test\\s*[,)]"
+              - kind: block_comment
+                follows:
+                  kind: attribute_item
+                  regex: "cfg\\((?:(?:all|any)\\()?\\s*test\\s*[,)]"
+constraints:
+  VEC:
+    not:
+      kind: call_expression
+  # The pushed expression has to actually use the binding. Otherwise the `let`
+  # is a side effect (an RAII guard, say) and hoisting it into a lazy closure
+  # would change when it runs and when it drops. It must also not read the
+  # destination: `out.extend(..)` holds `out` mutably borrowed while the
+  # iterator runs, so a closure that reads `out` will not compile (E0502).
+  PUSH:
+    all:
+      - any:
+          - pattern: $Y
+          - has:
+              stopBy: end
+              pattern: $Y
+      - not:
+          any:
+            - pattern: $VEC
+            - has:
+                stopBy: end
+                pattern: $VEC
+  # Same borrow problem one line up: `let n = out.len(); out.push(n);`.
+  LET_EXPR:
+    not:
+      any:
+        - pattern: $VEC
+        - has:
+            stopBy: end
+            pattern: $VEC
+ignores:
+  - "**/tests/**"
+  - "**/benches/**"
+  - "**/examples/**"
+  - "vendor/**"
+  - "target/**"
+  - ".claude/worktrees/**"
+message: |
+  Push-only loop with a single `let` binding — likely a `.map(...).collect()`.
+note: |
+  This is the [[map-collect-loop]] shape with one intermediate binding.
+  Replace:
+    fn build(items: Vec<i32>) -> Vec<i32> {
+        let mut out = Vec::new();
+        for x in items {
+            let y = transform(x);
+            out.push(use_y(y));
+        }
+        out
+    }
+  with (the `let mut out` line goes away too):
+    fn build(items: Vec<i32>) -> Vec<i32> {
+        items
+            .into_iter()
+            .map(|x| {
+                let y = transform(x);
+                use_y(y)
+            })
+            .collect()
+    }
+  Same signature, same elements in the same order, no side effects either way.
+
+  If `out` already exists and should be appended to rather than replaced, keep
+  the declaration and extend it instead:
+    out.extend(items.into_iter().map(|x| use_y(transform(x))));
+
+  Lower confidence than [[map-collect-loop]] because the body might rely on a
+  side effect between the `let` and the `push`. Skim before accepting.
+
+  Documented limits:
+    - Loop bodies containing `.await` or `?` are skipped — the closure changes
+      the desugaring and the rewrite does not carry over.
+    - The pushed expression must mention the `let` binding, so a body whose
+      `let` is an RAII guard (`let _guard = lock();`) is not reported.
+    - Neither the binding nor the pushed value may read the destination Vec.
+      `let n = out.len(); out.push(n);` cannot become `out.extend(..)` —
+      `extend` holds `out` mutably borrowed while the closure runs (E0502).
+    - Exactly two statements, `let` then `push`. A filter (`if cond { .. }`)
+      wrapped around them is a different shape and is not reported here.

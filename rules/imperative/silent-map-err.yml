@@ -1,0 +1,105 @@
+id: silent-map-err
+language: rust
+severity: hint
+rule:
+  all:
+    - any:
+        - pattern: $EXPR.map_err(|_| $$$BODY)
+        - pattern: $EXPR.map_err(|$IGN| $$$BODY)
+    # The replacement error type cannot carry a cause, so nothing is lost.
+    - not:
+        any:
+          - pattern: $E1.map_err(|_| ())
+          - pattern: $E2.map_err(|_| fmt::Error)
+          - pattern: $E3.map_err(|_| std::fmt::Error)
+    # The closure rebuilds context with an INTERPOLATING format!(...) — the
+    # failing input is still in the message, so the diagnosis is not lost.
+    # A bare `format!("failed")` is exempted no longer: it drops the source and
+    # adds nothing a caller could act on. Interpolation is detected on the
+    # macro's token tree, either an inline capture (`{path}`) or a positional
+    # argument (the comma).
+    - not:
+        has:
+          stopBy: end
+          kind: closure_expression
+          has:
+            stopBy: end
+            kind: macro_invocation
+            all:
+              - regex: "^format!"
+              - has:
+                  kind: token_tree
+                  regex: "(,|\\{\\s*[A-Za-z_])"
+    - not:
+        inside:
+          stopBy: end
+          any:
+            - kind: mod_item
+            - kind: function_item
+            - kind: impl_item
+          follows:
+            stopBy:
+              not:
+                any:
+                  - kind: attribute_item
+                  - kind: line_comment
+                  - kind: block_comment
+            kind: attribute_item
+            regex: "(cfg\\(\\s*test\\b|cfg\\((all|any)\\(\\s*test\\b|,\\s*test\\b|^#\\[\\w*:*\\w*test\\])"
+constraints:
+  IGN:
+    regex: "^_"
+  # `timeout(..).await` yields `Elapsed`, a unit struct: there is no cause to
+  # keep, and the duration is already in scope at the call site.
+  EXPR:
+    not:
+      regex: "timeout\\s*\\("
+ignores:
+  - "**/tests/**"
+  - "**/benches/**"
+  - "**/examples/**"
+  - "**/test_utils.rs"
+  - "vendor/**"
+  - "target/**"
+  - ".claude/worktrees/**"
+message: |
+  Original error discarded — .map_err(|_| ...) (and |_e|, |_ignored|)
+  replaces the error without preserving its cause, so the failure cannot be
+  diagnosed from the log. Prefer .map_err(MyError::Variant) when the variant
+  carries the source, or interpolate the failing input into the message.
+note: |
+  Before:
+    enum ConfigError { Unreadable }
+
+    fn load(path: &Path) -> Result<String, ConfigError> {
+        fs::read_to_string(path).map_err(|_| ConfigError::Unreadable)
+    }
+  After — same signature, same Ok value, same control flow:
+    enum ConfigError { Unreadable(std::io::Error) }
+
+    fn load(path: &Path) -> Result<String, ConfigError> {
+        fs::read_to_string(path).map_err(ConfigError::Unreadable)
+    }
+  The AFTER deliberately adds error visibility; that is the point of the rule.
+  It is not a refactor and it is not API-compatible: `ConfigError::Unreadable`
+  becomes `ConfigError::Unreadable(io::Error)`, which changes every pattern
+  match on that variant, its `Debug` output, and its size. Treat it as a small
+  migration you are choosing, not a rename. The Ok path is untouched.
+  If `impl From<io::Error> for ConfigError` exists, drop map_err and use `?`.
+
+  A cheaper fix when the enum must stay as it is: put the failing input in the
+  message with an interpolating `format!`, which also silences this rule.
+
+  Documented limits:
+  - ast-grep cannot see inside macro token trees, so
+    `tracing::warn!("{}", r.map_err(|_| E)?)` is not scanned. Pair with clippy.
+  - Only an INTERPOLATING `format!` counts as context-preserving — one with a
+    positional argument or an inline capture (`format!("bad path {path}")`).
+    A bare `format!("failed")` is reported: it drops the source and tells the
+    reader nothing the call site did not already know.
+  - Error types that carry nothing are exempted only when they are spelled
+    `()`, `fmt::Error`, or come from a `timeout(..)` receiver (`Elapsed`).
+    Other information-free error types still fire; silence those with
+    `#[allow]` and a comment.
+  - Hint-only: erasing a cause at an abstraction or security boundary is
+    often deliberate, and this rule cannot tell that from an oversight.

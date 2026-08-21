@@ -1,0 +1,78 @@
+id: push-str-format
+language: rust
+# Downgraded from `error`: this is one avoidable allocation, not a correctness
+# bug, and at `error` it hard-failed CI on in-file test modules. Clippy's
+# equivalent (`clippy::format_push_string`) is allow-by-default restriction.
+severity: warning
+rule:
+  all:
+    - any:
+        - pattern: $VAR.push_str(&format!($$$A1))
+        - pattern: $VAR.push_str(format!($$$A2).as_str())
+        # `+=` on a String is a compound_assignment_expr, which needs the
+        # context/selector form — a bare `$VAR += &format!($$$)` pattern fails
+        # to load and would abort the whole scan.
+        - pattern:
+            context: "fn __sg_ctx() { $VAR += &format!($$$A3); }"
+            selector: compound_assignment_expr
+    - not:
+        inside:
+          stopBy: end
+          kind: mod_item
+          follows:
+            kind: attribute_item
+            regex: "cfg\\(.*\\btest\\b"
+ignores:
+  - "**/tests/**"
+  - "**/benches/**"
+  - "**/examples/**"
+  - "**/test_utils.rs"
+  - "vendor/**"
+  - "target/**"
+  - ".claude/worktrees/**"
+message: |
+  Avoid push_str(&format!(...)) — it allocates an intermediate String.
+  Use write!($VAR, ...) instead, which formats directly into the buffer.
+note: |
+  Replace:
+    fn greet(buf: &mut String, name: &str) {
+        buf.push_str(&format!("hello {name}\n"));
+    }
+  with:
+    use std::fmt::Write;
+
+    fn greet(buf: &mut String, name: &str) {
+        let _ = write!(buf, "hello {name}\n");
+    }
+  This is an optimization of the SUCCESSFUL path, not an exact refactor. When
+  every `Display` impl involved succeeds — the normal case — both forms append
+  the same bytes and the `write!` form does it with one fewer heap allocation.
+  They diverge only on failure: `format!` builds the whole String first, so a
+  `Display` impl that writes half its output and then panics or returns
+  `fmt::Error` leaves `buf` untouched, while `write!` has already appended the
+  partial output directly into `buf`. If you format user types whose `Display`
+  can fail mid-write and you depend on all-or-nothing appends, keep `format!`.
+
+  Formatting into a `String` is infallible in practice, so discarding the
+  Result is correct; `let _ = write!(..)` trips neither unwrap-in-prod nor
+  let-underscore-call, because `write!` is a macro rather than a call
+  expression. It is still a deliberate discard: if you want the failure to be
+  visible, be explicit —
+    write!(buf, "hello {name}\n").expect("writing to a String cannot fail");
+  Never `.unwrap()` here — unwrap-in-prod is severity: error and would fail
+  CI on the replacement.
+
+  The same allocation hides in two other spellings, both reported:
+    buf.push_str(format!("..").as_str());
+    buf += &format!("..");
+
+  Documented limits:
+    - `$VAR` interpolates in `message:` but not in `note:`, so this note uses a
+      concrete `buf` rather than a metavariable.
+    - There is no type information, so a custom type with an inherent
+      `push_str` is reported even though it may not implement `fmt::Write`,
+      and `write!` would not compile against it. Check the receiver before
+      applying the fix.
+    - One-shot string building outside a loop costs one allocation; the rule
+      cannot tell hot paths from cold ones, which is part of why it is a
+      warning rather than an error.

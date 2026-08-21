@@ -1,0 +1,86 @@
+id: float-arith-cast-to-int
+language: rust
+severity: warning
+rule:
+  kind: type_cast_expression
+  all:
+    - has:
+        field: type
+        kind: primitive_type
+        regex: '^(u8|u16|u32|u64|u128|usize|i8|i16|i32|i64|i128|isize)$'
+    - has:
+        field: value
+        any:
+          - kind: parenthesized_expression
+          - kind: binary_expression
+    # Evidence the arithmetic is floating point: a float literal or an
+    # explicit `as f32` / `as f64` somewhere inside the expression.
+    - has:
+        field: value
+        has:
+          stopBy: end
+          any:
+            - kind: float_literal
+            - kind: type_cast_expression
+              has:
+                field: type
+                regex: '^f(32|64)$'
+    # Already rounded on purpose — truncation is the author's intent.
+    - not:
+        has:
+          field: value
+          has:
+            stopBy: end
+            kind: field_identifier
+            regex: '^(round|round_ties_even|floor|ceil|trunc)$'
+ignores:
+  - "**/tests/**"
+  - "**/benches/**"
+  - "**/examples/**"
+  - "vendor/**"
+  - ".claude/worktrees/**"
+  - "target/**"
+message: |
+  Floating-point arithmetic truncated by an `as` cast to an integer. `as`
+  rounds toward zero (so 9.999 becomes 9) and, on overflow or NaN, saturates
+  silently instead of panicking. For money, doses, and counts that is a wrong
+  answer with no error. State the rounding explicitly, then convert with a
+  checked conversion.
+note: |
+  A float-to-int `as` makes two decisions silently at once: truncate toward
+  zero, and saturate on overflow or NaN (`f64::NAN as u32` is 0, `1e30 as u32`
+  is `u32::MAX`). Neither shows up at the call site.
+
+  BEFORE (a $9.99 total renders as $9; a NaN price renders as $0):
+    fn dollar_value(btc_usd: f32, sats: u64) -> u32 {
+        (btc_usd as f64 * Amount::from_sat(sats).to_btc()) as u32
+    }
+
+  AFTER, option 1 — truncation was intended. Same signature, same output for
+  every input including NaN and overflow; the rule goes quiet:
+    fn dollar_value(btc_usd: f32, sats: u64) -> u32 {
+        (f64::from(btc_usd) * Amount::from_sat(sats).to_btc()).trunc() as u32
+    }
+    // `as` already truncates toward zero and saturates, so `.trunc()` changes
+    // nothing at runtime — it records the decision so the next reader can see
+    // it was a choice.
+
+  AFTER, option 2 — truncation was the bug. This DELIBERATELY changes results:
+    fn dollar_value(btc_usd: f32, sats: u64) -> Result<u32, Error> {
+        let dollars = f64::from(btc_usd) * Amount::from_sat(sats).to_btc();
+        if !dollars.is_finite() {
+            return Err(Error::AmountNotFinite);
+        }
+        u32::try_from(dollars.round() as i64).map_err(|_| Error::AmountOutOfRange)
+    }
+    // 9.99 now yields 10 instead of 9, and NaN or an out-of-range product
+    // yields an error instead of 0 or u32::MAX. That difference is the defect
+    // being fixed, and the signature changes to carry it. The explicit
+    // `is_finite` check is load-bearing: `f64::NAN.round() as i64` is 0, so
+    // `try_from` alone would happily return Ok(0) for a NaN price.
+
+  Documented limits: the float evidence is syntactic — a float literal or an
+  explicit `as f32`/`as f64` inside the expression. `(a * b) as u32` where `a`
+  and `b` are already-typed f64 bindings has no such marker and does not fire.
+  Clippy's `cast_possible_truncation` is pedantic-only and does not run under
+  the standard `-D warnings` gate, so this shape reaches production unflagged.

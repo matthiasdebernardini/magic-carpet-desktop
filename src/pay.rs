@@ -49,6 +49,8 @@ impl NwcPayer {
     /// The URI is a bearer secret. It is parsed here and never stored as text
     /// anywhere else, and `NwcPayer` has no `Debug` impl on purpose.
     pub fn connect(uri: &Secret) -> Result<Self, PayError> {
+        // The parse error can echo the URI, which carries the wallet secret.
+        // ast-grep-ignore: silent-map-err
         let parsed = NostrWalletConnectUri::parse(uri.expose()).map_err(|_| PayError::BadUri)?;
         Ok(Self {
             client: NostrWalletConnect::builder(parsed)

@@ -1,0 +1,73 @@
+id: untyped-json-return
+language: rust
+severity: off
+rule:
+  kind: function_item
+  has:
+    field: return_type
+    kind: generic_type
+    all:
+      - has:
+          field: type
+          regex: '^(Result|AppResult)$'
+      - has:
+          stopBy: end
+          any:
+            - kind: type_identifier
+              regex: '^Value$'
+            - kind: scoped_type_identifier
+              regex: 'serde_json::Value$'
+ignores:
+  - "**/tests/**"
+  - "**/benches/**"
+  - "**/examples/**"
+  - "vendor/**"
+  - ".claude/worktrees/**"
+  - "target/**"
+message: |
+  Fallible function returns `serde_json::Value`. The shape of a row/response
+  is now invisible to the compiler: every caller re-discovers field names and
+  types by hand, typos surface at runtime, and renaming a column breaks nothing
+  until production. Return a named struct and serialise at the HTTP/LLM edge.
+note: |
+  severity: off — REVIEW TRIGGER, not a CI gate. Run it explicitly:
+    sg scan --error=untyped-json-return
+  Legitimate uses exist (an LLM tool envelope, a passthrough proxy, a
+  dev-only SQL endpoint). A human or an AI review agent decides whether the
+  untyped boundary is deliberate; automation does not fail the build on it.
+
+  BEFORE (caller must know "restaurant_name" is a string and may be absent):
+    pub async fn list_visits(tx: &mut Tx, limit: i64) -> Result<Vec<Value>, Error> {
+        let rows: Vec<VisitRow> = sqlx::query_as(SQL).bind(limit).fetch_all(tx).await?;
+        Ok(rows
+            .into_iter()
+            .map(|r| json!({ "id": r.id, "restaurant_name": r.restaurant_name }))
+            .collect())
+    }
+
+  AFTER (same JSON on the wire, checked at compile time):
+    #[derive(Serialize)]
+    pub struct Visit {
+        pub id: Uuid,
+        pub restaurant_name: String,
+    }
+
+    pub async fn list_visits(tx: &mut Tx, limit: i64) -> Result<Vec<Visit>, Error> {
+        let rows: Vec<VisitRow> = sqlx::query_as(SQL).bind(limit).fetch_all(tx).await?;
+        Ok(rows
+            .into_iter()
+            .map(|r| Visit { id: r.id, restaurant_name: r.restaurant_name })
+            .collect())
+    }
+  `#[derive(Serialize)]` emits byte-identical JSON for these fields, so the
+  wire format and every error path are unchanged; only the in-process type is.
+  The signature changes exactly once, in the success type — callers that only
+  forwarded the value to `Json(...)` or `serde_json::to_string` need no edit.
+
+  Documented limits: scoped to `Value` inside a `Result`, so a deliberate
+  projection helper (`fn row_to_json(r: Row) -> Value`) stays silent. The match
+  is syntactic on the written return type, with two consequences worth knowing:
+  an alias that hides the `Value` (`type ApiJson = Result<Value, Error>;
+  fn f() -> ApiJson`) is NOT matched, and a `Value` in the error half
+  (`Result<u8, serde_json::Value>`) IS matched even though the success type is
+  typed — rare, and arguably still worth a look.

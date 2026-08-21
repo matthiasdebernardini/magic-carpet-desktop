@@ -1,0 +1,110 @@
+id: match-some-push-loop
+language: rust
+# Hint, not warning: this is Option plumbing, not an error-handling defect,
+# and the shape did not occur once in a ~90k LOC scan of real code.
+severity: hint
+# Matched with exact whole-loop patterns that back-reference the Some payload.
+# A relational "some arm contains a push" check was tried and removed: it also
+# reported `Some(y) => out.push(0)`, `Some(y) => { audit(y); out.push(y); }`,
+# and loops that do more work after the match — none of which `.filter_map(..)`
+# reproduces.
+#
+# Only the comma-less spelling of each arm list is listed. ast-grep treats the
+# arm separator as an unnamed node, so the comma-less pattern matches BOTH
+# `Some(y) => out.push(y),` and rustfmt's block-bodied `Some(y) => { .. }`
+# with no comma; the comma-ful pattern matches strictly fewer shapes.
+rule:
+  all:
+    - any:
+        - pattern: |
+            for $X in $ITER {
+              match $EXPR {
+                Some($Y) => $SOMEBODY
+                $NONEPAT => $NONEBODY
+              }
+            }
+        - pattern: |
+            for $X in $ITER {
+              match $EXPR {
+                $NONEPAT => $NONEBODY
+                Some($Y) => $SOMEBODY
+              }
+            }
+    # `Some(y) if cond` is a filter, not a filter_map. A bare metavariable in
+    # pattern position matches a guarded arm too, so the guard has to be
+    # excluded explicitly.
+    - not:
+        has:
+          kind: match_arm
+          has:
+            field: pattern
+            kind: match_pattern
+            has: { field: condition, pattern: $GUARD }
+          stopBy: end
+constraints:
+  # The Some arm must push the bound payload and nothing else. A transform
+  # (`out.push(g(y))`), a constant (`out.push(0)`), or an extra statement all
+  # need a different rewrite, so none of them match.
+  SOMEBODY:
+    any:
+      - pattern: $VEC.push($Y)
+      - all:
+          - kind: block
+          - has: { pattern: "$VEC.push($Y);" }
+          - not: { has: { kind: expression_statement, nthChild: 2 } }
+  NONEPAT:
+    regex: "^(None|_)$"
+  NONEBODY:
+    any:
+      - { kind: block, regex: "^\\{\\s*\\}$" }
+      - { kind: unit_expression }
+      - { kind: continue_expression }
+ignores:
+  - "**/tests/**"
+  - "**/benches/**"
+  - "**/examples/**"
+  - "vendor/**"
+  - "target/**"
+  - ".claude/worktrees/**"
+message: |
+  Match-Some-push loop — collapse into `.filter_map(...)`.
+note: |
+  Replace:
+    fn doubled(items: Vec<i32>) -> Vec<i32> {
+        let mut out = Vec::new();
+        for x in items {
+            match x.checked_mul(2) {
+                Some(y) => out.push(y),
+                None => {}
+            }
+        }
+        out
+    }
+  with:
+    fn doubled(items: Vec<i32>) -> Vec<i32> {
+        items.into_iter().filter_map(|x| x.checked_mul(2)).collect()
+    }
+  Same signature, same Vec, same order — only the spelling changes.
+
+  When the loop calls a named function and pushes the binding unchanged, the
+  closure is redundant: `items.into_iter().filter_map(f).collect()`.
+  When the push transforms the binding (`out.push(g(y))`), keep the transform
+  inside the closure so it is not lost:
+    .filter_map(|x| f(x).map(g))
+
+  This is the same shape as the if-let-some-push-loop rule written with
+  `match`.
+
+  Documented limits:
+    - The `match` must be the loop body's ONLY statement. Work after the match
+      (`None => continue,` then `audit();`) is not reported: the plain
+      `.filter_map(..)` rewrite would drop it.
+    - The Some arm must push the bound payload and nothing else. A constant
+      (`Some(y) => out.push(0)`), a transform (`out.push(g(y))`), and an extra
+      effect (`Some(y) => { audit(y); out.push(y); }`) are all skipped.
+    - The None arm must be `None` or `_`, with a body of `{}`, `()` or
+      `continue`. Anything else is doing work.
+    - Matches with a third arm or with a guarded arm are not reported, because
+      `.filter_map()` cannot express either.
+    - Nested payload patterns (`Some(Ok(y))`) are not reported: those need
+      `.and_then(|r| r.ok())`, not a bare `.filter_map()`.

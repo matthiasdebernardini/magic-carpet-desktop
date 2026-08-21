@@ -1,0 +1,149 @@
+id: stringly-typed-match
+language: rust
+# Hint, not warning: 37 hits on a ~90k LOC scan, dominated by hand-rolled
+# CLI argument parsing (where the literals ARE the interface) and lookup
+# tables over third-party identifiers (where an enum needs editing on every
+# vendor release).
+severity: hint
+rule:
+  all:
+    - kind: match_expression
+    - has:
+        field: value
+        any:
+          - pattern: $EXPR.as_str()
+          - pattern: $EXPR.as_ref()
+          - pattern: $EXPR.trim()
+          - pattern: "&*$EXPR"
+          - pattern: "&$EXPR[..]"
+    # The message claims exhaustiveness is the missing thing, which only bites
+    # once there are at least TWO literal arms. A single-literal lookup
+    # (`match model.as_str() { "text-embedding-3-large" => 3072, _ => 1536 }`)
+    # is a table over identifiers someone else owns, and an enum is the wrong
+    # answer there — it was the rule's largest false-positive class.
+    #
+    # Counted with `precedes` rather than `nthChild`: nthChild counts unnamed
+    # children, so a comment between arms shifts every position.
+    - has:
+        stopBy: end
+        all:
+          - kind: match_arm
+          - has:
+              field: pattern
+              has:
+                stopBy: end
+                kind: string_literal
+          - precedes:
+              stopBy: end
+              all:
+                - kind: match_arm
+                - has:
+                    field: pattern
+                    has:
+                      stopBy: end
+                      kind: string_literal
+    # Tolerant of lifetimes and paths: impl<'a> TryFrom<&'a str>,
+    # impl std::str::FromStr, impl std::convert::TryFrom<String>.
+    - not:
+        inside:
+          stopBy: end
+          kind: impl_item
+          regex: "^impl(<[^>]*>)?\\s+(\\w+::)*(FromStr|TryFrom)\\b"
+    # Anchored on the function's name FIELD, not its text, so a comment
+    # mentioning `fn parse()` does not exempt the whole function.
+    - not:
+        inside:
+          stopBy: end
+          kind: function_item
+          has:
+            field: name
+            regex: "^(from_str|try_from|parse|parse_[a-z0-9_]+|from_[a-z0-9_]+|[a-z0-9_]+_from_str|deserialize|deserialize_[a-z0-9_]+|visit_str|visit_string|visit_borrowed_str)$"
+    - not:
+        inside:
+          stopBy: end
+          any:
+            - kind: mod_item
+            - kind: function_item
+            - kind: impl_item
+          follows:
+            stopBy:
+              not:
+                any:
+                  - kind: attribute_item
+                  - kind: line_comment
+                  - kind: block_comment
+            kind: attribute_item
+            regex: "(cfg\\(\\s*test\\b|cfg\\((all|any)\\(\\s*test\\b|,\\s*test\\b|^#\\[\\w*:*\\w*test\\])"
+ignores:
+  - "**/tests/**"
+  - "**/benches/**"
+  - "**/examples/**"
+  - "**/test_utils.rs"
+  - "vendor/**"
+  - "target/**"
+  - ".claude/worktrees/**"
+message: |
+  Stringly-typed match — matching a &str against literal arms gives you no
+  exhaustiveness checking: add a case to the domain and the compiler stays
+  quiet while the wildcard arm silently absorbs it. Parse the string into an
+  enum once, at the boundary, then match on the enum.
+note: |
+  Before:
+    fn threshold(input: String) -> u8 {
+        match input.as_str() {
+            "debug" => 0,
+            "info" => 1,
+            _ => 2,
+        }
+    }
+  After — same input, same output for every string, exhaustiveness now
+  checked by the compiler:
+    enum Level {
+        Debug,
+        Info,
+        Warn,
+    }
+
+    impl std::str::FromStr for Level {
+        type Err = ();
+
+        fn from_str(input: &str) -> Result<Self, Self::Err> {
+            match input {
+                "debug" => Ok(Self::Debug),
+                "info" => Ok(Self::Info),
+                _ => Err(()),
+            }
+        }
+    }
+
+    fn threshold(input: String) -> u8 {
+        match input.parse::<Level>().unwrap_or(Level::Warn) {
+            Level::Debug => 0,
+            Level::Info => 1,
+            Level::Warn => 2,
+        }
+    }
+  The one remaining literal match lives inside `impl FromStr`, which this
+  rule exempts on purpose. `unwrap_or(Level::Warn)` reproduces the original
+  `_ => 2` arm exactly, and avoids the `unwrap_or_default()` that the sibling
+  unwrap-or-default rule would flag.
+
+  Documented limits:
+  - Recognised scrutinees are `.as_str()`, `.as_ref()`, `.trim()`, `&*s` and
+    `&s[..]`. A plain `match s` where `s: &str` is the same smell but is
+    indistinguishable from matching an enum without type information, so it
+    is not reported.
+  - At least TWO string-literal arms are required. A one-literal lookup over
+    identifiers someone else owns —
+    `match model.as_str() { "text-embedding-3-large" => 3072, _ => 1536 }` —
+    is NOT reported: an enum there needs editing on every vendor release.
+    The count uses `precedes` rather than `nthChild`, because nthChild counts
+    unnamed children and a comment between arms would shift every position.
+  - Escape hatches are `impl FromStr` / `impl TryFrom` blocks and functions
+    named `from_str`, `try_from`, `parse`, `parse_*`, `from_*`, `*_from_str`,
+    plus the serde parser boundary: `deserialize`, `deserialize_*`,
+    `visit_str`, `visit_string`, `visit_borrowed_str`. Hand-rolled CLI
+    argument parsing belongs in a `parse_args`-shaped function for this
+    reason.
+  - Hint-only: at a real parsing boundary the string literals ARE the
+    interface, and the rule cannot tell that boundary from a leaked one.

@@ -1,0 +1,79 @@
+id: deep-generic-type
+language: rust
+severity: off
+rule:
+  all:
+    # Four generic layers: `A<..B<..C<..D<..>>>>`.
+    - kind: generic_type
+    - has:
+        stopBy: end
+        kind: generic_type
+        has:
+          stopBy: end
+          kind: generic_type
+          has:
+            stopBy: end
+            kind: generic_type
+    # Report the outermost type only; otherwise a 5-layer type reports twice.
+    - not:
+        inside:
+          stopBy: end
+          kind: generic_type
+    # Inline unit tests are not production reading load.
+    - not:
+        inside:
+          stopBy: end
+          kind: mod_item
+          follows:
+            stopBy:
+              not:
+                kind: attribute_item
+            kind: attribute_item
+            regex: "cfg\\(test\\)"
+ignores:
+  - "**/tests/**"
+  - "**/benches/**"
+  - "**/examples/**"
+  - "vendor/**"
+  - "target/**"
+  - ".claude/worktrees/**"
+  - "**/generated/**"
+  - "**/*.pb.rs"
+message: >-
+  A generic type is nested 4+ layers deep, so the signature reads as container
+  mechanics rather than intent. Name a stable domain chunk if one exists.
+note: |
+  HOW THIS RULE RUNS: it ships at `severity: off`, so it is absent from the
+  default gates — plain `sg scan` (CI) and the pre-commit hook never report it.
+  Enable it explicitly for a review pass and judge each hit; do not introduce
+  aliases merely to satisfy the detector:
+      sg scan --warning=deep-generic-type src/   # advisory, exit 0
+      sg scan --error=deep-generic-type src/     # exit 1 on a hit
+
+  BEFORE (four layers; a reader has to unwrap the whole thing before knowing
+  what one entry means):
+    type Histories =
+        HashMap<UserId, Vec<Result<Option<Transaction>, Error>>>;
+
+  AFTER (exactly the same expanded type — aliases are transparent, so nothing
+  about the code's behavior or its inference changes; each name is a chunk the
+  reader can hold):
+    type TransactionOutcome = Result<Option<Transaction>, Error>;
+    type TransactionHistory = Vec<TransactionOutcome>;
+    type Histories = HashMap<UserId, TransactionHistory>;
+
+  Only name a layer that is a real domain concept. `type StringVec = Vec<String>`
+  buys nothing and costs the reader a jump to the definition; the win here is
+  that `TransactionOutcome` names something the domain already talks about.
+
+  Documented limits (deliberate, not bugs):
+    - Threshold is 4 layers. `HashMap<UserId, Vec<Transaction>>` is silent.
+    - Only the outermost type is reported, so a 5-layer type is one finding.
+    - Depth is textual, not expanded. A signature written with an alias that
+      itself expands 4 layers deep is silent — which is the point, since the
+      alias is the fix.
+    - Any 4-deep generic fires, including ones with no better spelling
+      (`Arc<Mutex<HashMap<K, V>>>` wrapped once more). That is why this rule is
+      opt-in: read the hit, then fix or dismiss it.
+    - `#[cfg(test)] mod ...` is skipped in any attribute order, but only when the
+      `#[cfg(test)]` sits in the attribute run directly above the `mod`.

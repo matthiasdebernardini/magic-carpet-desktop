@@ -1,0 +1,213 @@
+id: complex-conditional
+language: rust
+severity: warning
+rule:
+  kind: binary_expression
+  all:
+    # (1) the boolean chain carries at least 3 operators.
+    #     stopBy: closure_expression keeps a callback body from inflating the
+    #     operator count of the enclosing condition.
+    - any:
+        - has:
+            field: operator
+            regex: "^&&$"
+        - has:
+            field: operator
+            regex: "^\\|\\|$"
+    - any:
+        # (1a) SKEWED tree: root -> operand -> operand, three levels deep.
+        #      Catches `a && b && c && (d || e)`.
+        - has:
+            stopBy:
+              kind: closure_expression
+            kind: binary_expression
+            all:
+              - any:
+                  - has:
+                      field: operator
+                      regex: "^&&$"
+                  - has:
+                      field: operator
+                      regex: "^\\|\\|$"
+              - has:
+                  stopBy:
+                    kind: closure_expression
+                  kind: binary_expression
+                  any:
+                    - has:
+                        field: operator
+                        regex: "^&&$"
+                    - has:
+                        field: operator
+                        regex: "^\\|\\|$"
+        # (1b) BALANCED tree: root plus one boolean operator in EACH operand
+        #      subtree. A depth-only counter misses `(a && b) || (c && d)` and
+        #      `!(a && b && (c || d))`, which carry the same 3 operators.
+        - all:
+            - has:
+                field: left
+                any:
+                  - all:
+                      - kind: binary_expression
+                      - has:
+                          field: operator
+                          regex: "^(?:&&|\\|\\|)$"
+                  - has:
+                      stopBy:
+                        any:
+                          - kind: closure_expression
+                          - kind: function_item
+                          - kind: async_block
+                      kind: binary_expression
+                      has:
+                        field: operator
+                        regex: "^(?:&&|\\|\\|)$"
+            - has:
+                field: right
+                any:
+                  - all:
+                      - kind: binary_expression
+                      - has:
+                          field: operator
+                          regex: "^(?:&&|\\|\\|)$"
+                  - has:
+                      stopBy:
+                        any:
+                          - kind: closure_expression
+                          - kind: function_item
+                          - kind: async_block
+                      kind: binary_expression
+                      has:
+                        field: operator
+                        regex: "^(?:&&|\\|\\|)$"
+    # (2) the chain MIXES && and ||, so the reader has to hold a precedence tree.
+    #     A homogeneous chain (a || b || c || d) is one membership/validation
+    #     chunk, not three, and is deliberately not reported.
+    - any:
+        - has:
+            field: operator
+            regex: "^&&$"
+        - has:
+            stopBy:
+              kind: closure_expression
+            kind: binary_expression
+            has:
+              field: operator
+              regex: "^&&$"
+    - any:
+        - has:
+            field: operator
+            regex: "^\\|\\|$"
+        - has:
+            stopBy:
+              kind: closure_expression
+            kind: binary_expression
+            has:
+              field: operator
+              regex: "^\\|\\|$"
+    # (3) report the outermost chain only; without this a 5-operator condition
+    #     emits one finding per sub-chain and stacks duplicate blocking errors.
+    #     The walk goes up through ANCESTORS (stopping at an execution
+    #     boundary), not just the immediate parent: an immediate-parent-only
+    #     guard let `((a && b && c) || d) && e` report twice, because the inner
+    #     chain's parent is a parenthesized_expression, not the outer binary.
+    - not:
+        inside:
+          stopBy:
+            any:
+              - kind: closure_expression
+              - kind: function_item
+              - kind: async_block
+          kind: binary_expression
+          has:
+            field: operator
+            regex: "^(?:&&|\\|\\|)$"
+    # (4) it really is a branch condition. stopBy: end walks through
+    #     parentheses and `!(...)`; match_pattern covers match guards.
+    - inside:
+        stopBy:
+          kind: closure_expression
+        field: condition
+        any:
+          - kind: if_expression
+          - kind: while_expression
+          - kind: match_pattern
+    # (5) inline unit tests are not production reading load.
+    - not:
+        inside:
+          stopBy: end
+          kind: mod_item
+          follows:
+            stopBy:
+              not:
+                kind: attribute_item
+            kind: attribute_item
+            regex: "cfg\\(test\\)"
+ignores:
+  - "**/tests/**"
+  - "**/benches/**"
+  - "**/examples/**"
+  - "vendor/**"
+  - "target/**"
+  - ".claude/worktrees/**"
+  - "**/generated/**"
+  - "**/*.pb.rs"
+message: >-
+  This branch condition or match guard mixes && and || across 3+ operators; the
+  reader must hold every sub-condition and the precedence tree in working memory
+  at once. Name coherent predicates or make the grouping explicit, without
+  changing short-circuit behavior.
+note: |
+  BEFORE (one condition, 4 operands, && and || mixed — the reader holds the whole
+  precedence tree at once):
+      impl Account {
+          fn can_transfer(&self, amount: u64) -> bool {
+              if self.balance >= amount
+                  && !self.frozen
+                  && self.kyc_verified
+                  && (amount <= self.daily_limit || self.is_internal)
+              {
+                  return true;
+              }
+              false
+          }
+      }
+
+  AFTER (same signature, same result for every input — three named chunks, and
+  every hoisted operand is a side-effect-free field read):
+      impl Account {
+          fn can_transfer(&self, amount: u64) -> bool {
+              let has_funds = self.balance >= amount;
+              let is_active = !self.frozen && self.kyc_verified;
+              let within_limit = amount <= self.daily_limit || self.is_internal;
+              if has_funds && is_active && within_limit {
+                  return true;
+              }
+              false
+          }
+      }
+
+  Caveat: `&&`/`||` short-circuit, a `let` does not. Only hoist side-effect-free,
+  always-safe sub-conditions. If a later operand guards an earlier one
+  (`i < len && v[i] == x`), keep it inline or use a nested `if` — otherwise the
+  refactor is not behavior-equivalent.
+
+  Documented limits (deliberate, not bugs):
+    - Both chain shapes count: skewed (`a && b && c && (d || e)`) and balanced
+      (`(a && b) || (c && d)`, `!(a && b && (c || d))`). Only the OUTERMOST chain
+      of a condition is reported, so one condition is one finding even when the
+      sub-chains sit behind parentheses.
+    - Homogeneous chains are silent. `c == '#' || c == '`' || c == '*' || c == '-'`
+      and `a.is_none() && b.is_none() && c.is_none() && d.is_none()` are single
+      membership/validation chunks; an audit of ~90k LOC of first-party Rust found
+      they were the bulk of this commit blocker's false positives.
+    - Closure bodies are their own reasoning scope. Operators inside a closure do not
+      count toward the enclosing condition, and a chain written entirely inside a
+      closure argument (`items.iter().any(|i| a && b && c && (d || e))`) is not
+      reported at all.
+    - `#[cfg(test)] mod ...` is skipped in any attribute order, but only when the
+      `#[cfg(test)]` sits in the attribute run directly above the `mod`. A test module
+      reached some other way (a `#[cfg(test)]` on an enclosing `mod`, `include!`) is
+      still linted.
+    - The chain must be a condition of `if` / `while` / a match guard. A boolean chain
+      bound with `let` and used later is not reported.

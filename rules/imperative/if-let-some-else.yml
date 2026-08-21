@@ -1,0 +1,108 @@
+id: if-let-some-else
+language: rust
+severity: hint
+rule:
+  all:
+    - pattern: |
+        if let Some($X) = $Y {
+          $$$
+        } else {
+          $$$
+        }
+    # Divergence and effect escapes: none of these have a combinator rewrite.
+    - not:
+        has:
+          any:
+            - kind: break_expression
+            - kind: continue_expression
+            - kind: try_expression
+            - kind: await_expression
+            - kind: yield_expression
+          stopBy: end
+    # A `return` reachable from the arms without crossing a closure boundary
+    # exits the enclosing body and blocks the rewrite; one nested inside a
+    # closure in an arm returns from that closure and is harmless. Traversal
+    # stops AT `closure_expression`, so the boundary is decided by where the
+    # return sits relative to this if — not by whether some ancestor happens
+    # to be a closure. The older `not: inside: closure_expression` spelling
+    # got that backwards for an if/else that was itself inside a closure:
+    # `let f = |o| { if let Some(x) = o { return x } else { 0 } };` was
+    # reported even though the `return` exits `f`.
+    - not:
+        has:
+          kind: return_expression
+          stopBy:
+            kind: closure_expression
+    # `else { panic!(..) }` wants `.expect(..)` or let-else, not `map_or_else`.
+    - not:
+        has:
+          kind: macro_invocation
+          regex: '^(panic|unreachable|todo|unimplemented)!'
+          stopBy: end
+    # Arms that run statements are side-effecting, not value-producing;
+    # if/else is the right shape for those.
+    - not:
+        has:
+          field: consequence
+          has:
+            kind: expression_statement
+    - not:
+        has:
+          field: alternative
+          has:
+            kind: block
+            has:
+              kind: expression_statement
+ignores:
+  - "**/tests/**"
+  - "**/benches/**"
+  - "**/examples/**"
+  - "vendor/**"
+  - "target/**"
+  - ".claude/worktrees/**"
+message: |
+  if let Some/else over two value arms — use `.map_or_else()`.
+note: |
+  Replace:
+    fn label(opt: Option<i32>) -> String {
+        if let Some(x) = opt {
+            format!("got {x}")
+        } else {
+            "none".to_string()
+        }
+    }
+  with:
+    fn label(opt: Option<i32>) -> String {
+        opt.map_or_else(|| "none".to_string(), |x| format!("got {x}"))
+    }
+  Both build `"none".to_string()` only on the None path, so this is a
+  straight refactor — same signature, same result, same allocations.
+
+  Use the EAGER form only when the default is a cheap, side-effect-free
+  value:
+    opt.map_or(0, |x| x + 1)
+  `opt.map_or(expensive(), |x| ..)` runs `expensive()` on BOTH paths — that
+  is a behavior change, not a refactor. `opt.map(..).unwrap_or(..)` has the
+  same trap and is additionally linted by clippy::map_unwrap_or (pedantic).
+
+  When the else branch diverges (returns, breaks, panics), reach for
+  let-else instead — this rule deliberately does not fire there:
+    let Some(x) = opt else { return Err(E::Missing); };
+    let Some(x) = opt else { panic!("impossible") };
+
+  Keep the if/else when a branch uses `?`, `.await`, `break`, `continue`, a
+  `return`, or runs statements for their side effects. clippy keeps its own
+  `option_if_let_else` in `pedantic` because the rewrite is a wash once the
+  arms grow past one expression.
+
+  Documented limits: the "value arm" test is syntactic. An arm whose tail is
+  a block-shaped expression used as a value (a nested `if`/`match`) parses as
+  a statement and is skipped; an arm that only binds with `let` before its
+  tail expression still fires. A `return` counts against the rewrite only
+  when it is reachable from the arms without crossing a closure boundary, so
+  `if let Some(x) = opt { call(|| return x) } else { 0 }` is still reported
+  while the same if/else placed inside a closure is not.
+
+  Hint-only: this is a readability preference, and it was the third-noisiest
+  rule in the catalog on real code (147 hits across ~90k LOC). Most hits were
+  arms that read better as an `if let` than as a combinator.

@@ -1,0 +1,87 @@
+id: unwrap-in-prod
+language: rust
+severity: error
+rule:
+  all:
+    - pattern: $EXPR.unwrap()
+    # Skip test code: `#[cfg(test)] mod|fn|impl`, `#[cfg(all(test, ..))]`,
+    # `#[cfg(any(test, ..))]`, `#[test]`, `#[tokio::test]` — tolerating extra
+    # attributes and comments between the attribute and the item.
+    # Deliberately does NOT match `cfg(not(test))`, which gates production code.
+    - not:
+        inside:
+          stopBy: end
+          any:
+            - kind: mod_item
+            - kind: function_item
+            - kind: impl_item
+          follows:
+            stopBy:
+              not:
+                any:
+                  - kind: attribute_item
+                  - kind: line_comment
+                  - kind: block_comment
+            kind: attribute_item
+            regex: "(cfg\\(\\s*test\\b|cfg\\((all|any)\\(\\s*test\\b|,\\s*test\\b|^#\\[\\w*:*\\w*test\\])"
+ignores:
+  - "**/tests/**"
+  - "**/benches/**"
+  - "**/examples/**"
+  - "**/test_utils.rs"
+  - "**/build.rs"
+  - "vendor/**"
+  - "target/**"
+  - ".claude/worktrees/**"
+message: |
+  .unwrap() in production code — the panic message names only the file and
+  line, so an operator sees "called `Option::unwrap()` on a `None` value" and
+  nothing about what was missing. Use .expect("reason") when the panic is
+  intended, ? when the caller should decide, or .unwrap_or/.map_or/.ok_or_else
+  when there is a sane fallback.
+note: |
+  Before:
+    fn bind_addr(raw: &str) -> SocketAddr {
+        raw.parse().unwrap()
+    }
+  After — same signature, same value on success, panics on exactly the same
+  inputs, message now says why:
+    fn bind_addr(raw: &str) -> SocketAddr {
+        raw.parse().expect("BIND_ADDR must be host:port")
+    }
+  Not a fully behavior-preserving change: the panic PAYLOAD differs. The
+  message an operator reads in the log changes, and code that catches the
+  unwind (`std::panic::catch_unwind`, a custom `panic::set_hook`, a test
+  asserting on the panic string) sees the new text. That is the improvement,
+  but if something downstream matches on the old message, update it too.
+
+  Two alternatives that DO change behavior, so pick them deliberately:
+    // caller decides — signature changes, no panic:
+    fn bind_addr(raw: &str) -> Result<SocketAddr, AddrParseError> { raw.parse() }
+    // fallback — never panics, silently accepts bad input:
+    fn bind_addr(raw: &str) -> SocketAddr {
+        raw.parse().unwrap_or(SocketAddr::from(([127, 0, 0, 1], 8080)))
+    }
+
+  Documented limits:
+  - ast-grep cannot see inside macro token trees, so
+    `tracing::info!("{}", x.unwrap())` and `format!("{}", x.unwrap())` are NOT
+    reported. This rule is a floor, not a gate — pair it with
+    `#![cfg_attr(not(test), deny(clippy::unwrap_used))]`, which is type-aware
+    and macro-aware.
+  - `write!(&mut string, ..).unwrap()` is infallible in practice but sits
+    outside the token tree, so it IS reported. Spell it
+    `.expect("writing to a String cannot fail")`.
+  - Modules gated on a test-ish feature (`#[cfg(feature = "testing")]`) are
+    still scanned; only `test` proper is recognised.
+  - There is no type information, so an inherent `unwrap()` of your own — on
+    a builder, a newtype, a lock wrapper — is reported too.
+  - The prescribed `.expect(..)` still panics. This rule is about making the
+    panic legible, not about removing it; the two alternatives above are the
+    ones that remove it.
+
+  Severity stays `error` on purpose. It is the catalog's one hard gate: the
+  point is that a fresh `.unwrap()` cannot reach `main` without someone typing
+  a reason or an `#[allow]`. The caveats above are real, and each has a
+  one-line answer (`.expect(..)`, or an allow with a comment) — they are
+  arguments for writing that line, not for lowering the bar.
