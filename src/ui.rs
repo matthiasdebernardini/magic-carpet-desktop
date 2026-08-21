@@ -5,7 +5,7 @@ use iced::widget::{
 };
 use iced::{Element, Fill, Font, Length};
 
-use crate::app::{App, Message, OnboardStep};
+use crate::app::{App, Message, OnboardStep, Screen};
 use crate::ledger::PayState;
 use crate::secrets::Secret;
 use crate::theme::{self, Chip};
@@ -154,7 +154,7 @@ pub fn home(app: &App) -> Element<'_, Message> {
     .align_y(iced::Alignment::Center);
 
     column![
-        top_bar(true),
+        top_bar(Screen::Home),
         identity_rows(app),
         arm_box(app),
         limits(app),
@@ -166,19 +166,20 @@ pub fn home(app: &App) -> Element<'_, Message> {
     .into()
 }
 
-fn top_bar<'a>(on_home: bool) -> Element<'a, Message> {
-    let segment = |label: &'a str, selected: bool, msg: Message| {
+fn top_bar<'a>(showing: Screen) -> Element<'a, Message> {
+    let segment = |label: &'a str, screen: Screen, msg: Message| {
         button(text(label).size(11))
             .padding([5, 12])
-            .style(theme::btn_segment(selected))
+            .style(theme::btn_segment(showing == screen))
             .on_press(msg)
     };
     row![
         text("Magic Carpet").size(13).font(MEDIUM).width(Fill),
         container(
             row![
-                segment("Bounties", on_home, Message::ShowHome),
-                segment("Payments", !on_home, Message::ShowPayments),
+                segment("Bounties", Screen::Home, Message::ShowHome),
+                segment("Payments", Screen::Payments, Message::ShowPayments),
+                segment("History", Screen::History, Message::ShowHistory),
             ]
             .spacing(2)
         )
@@ -263,6 +264,7 @@ fn identity_rows(app: &App) -> Element<'_, Message> {
                 })
                 .width(Fill),
             ghost_sm("Copy report", Message::CopyReport),
+            ghost_sm("Export bundle", Message::ExportBundle),
         ]
         .spacing(8)
         .align_y(iced::Alignment::Center)
@@ -708,11 +710,62 @@ pub fn payments(app: &App) -> Element<'_, Message> {
     .spacing(10);
 
     column![
-        top_bar(false),
+        top_bar(Screen::Payments),
         text("Payments").size(15),
         header,
         rule::horizontal(1).style(theme::divider_rule),
         scrollable(list).height(Fill),
+    ]
+    .spacing(10)
+    .padding(PAD)
+    .into()
+}
+
+// ---------------------------------------------------------------- history
+
+/// Every status message, newest first. The status line shows one at a time and
+/// the interesting one is usually three messages ago, so this screen is where
+/// "it said something and then it went away" gets answered. The log survives a
+/// restart, so a crash is still readable afterwards.
+pub fn history(app: &App) -> Element<'_, Message> {
+    let mut list = column![].spacing(6);
+    if app.events.is_empty() {
+        list = list.push(
+            text("Nothing logged yet.")
+                .size(13)
+                .color(theme::NEUTRAL_500),
+        );
+    }
+    for (at, message) in app.events.iter().rev() {
+        list = list.push(
+            row![
+                text(hhmmss_utc(*at))
+                    .size(12)
+                    .font(MONO)
+                    .color(theme::NEUTRAL_500)
+                    .width(W_TIME),
+                text(message.as_str())
+                    .size(12)
+                    .color(theme::NEUTRAL_300)
+                    .width(Fill),
+            ]
+            .spacing(10),
+        );
+    }
+
+    let header = row![
+        column_head("TIME (UTC)", W_TIME),
+        column_head("EVENT", Fill)
+    ]
+    .spacing(10);
+
+    column![
+        top_bar(Screen::History),
+        text("History").size(15),
+        header,
+        rule::horizontal(1).style(theme::divider_rule),
+        scrollable(list).height(Fill),
+        status_line(app),
     ]
     .spacing(10)
     .padding(PAD)
@@ -755,6 +808,7 @@ fn status_line(app: &App) -> Element<'_, Message> {
             .color(theme::NEUTRAL_400)
             .width(Fill),
         ghost_sm("Copy report", Message::CopyReport),
+        ghost_sm("Export bundle", Message::ExportBundle),
     ]
     .spacing(8)
     .align_y(iced::Alignment::Center)
@@ -851,6 +905,41 @@ pub fn hhmmss_utc(unix_seconds: i64) -> String {
     )
 }
 
+/// `YYYYMMDD-HHMMSS` in UTC, for a filename. Two exports a minute apart must
+/// sort next to each other and not overwrite one another.
+pub fn stamp_utc(unix_seconds: i64) -> String {
+    let (year, month, day) = civil_from_days(unix_seconds.div_euclid(86_400));
+    let within_day = unix_seconds.rem_euclid(86_400);
+    format!(
+        "{year:04}{month:02}{day:02}-{:02}{:02}{:02}",
+        within_day / 3600,
+        (within_day % 3600) / 60,
+        within_day % 60,
+    )
+}
+
+/// Days since 1970-01-01 to a proleptic Gregorian date. Howard Hinnant's
+/// `civil_from_days`, transcribed. Ten lines of arithmetic is a smaller thing
+/// to carry than a date library the app needs nowhere else.
+fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    // Shift the epoch to 0000-03-01 so leap day lands at the end of the year.
+    let shifted = days + 719_468;
+    let era = shifted.div_euclid(146_097);
+    let day_of_era = shifted.rem_euclid(146_097);
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let march_month = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * march_month + 2) / 5 + 1;
+    let month = if march_month < 10 {
+        march_month + 3
+    } else {
+        march_month - 9
+    };
+    let year = year_of_era + era * 400 + i64::from(month <= 2);
+    (year, month, day)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -869,5 +958,15 @@ mod tests {
         assert_eq!(hhmm_utc(1_785_600_780), "16:13");
         assert_eq!(hhmm_utc(0), "00:00");
         assert_eq!(hhmm_utc(86_399), "23:59");
+    }
+
+    #[test]
+    fn the_export_filename_stamp_reads_as_a_utc_date_and_time() {
+        // 2026-08-01T16:13:00Z — the first proven wallet send.
+        assert_eq!(stamp_utc(1_785_600_780), "20260801-161300");
+        assert_eq!(stamp_utc(0), "19700101-000000");
+        // A leap day, and the last second before the next one.
+        assert_eq!(stamp_utc(1_709_164_800), "20240229-000000");
+        assert_eq!(stamp_utc(1_709_251_199), "20240229-235959");
     }
 }

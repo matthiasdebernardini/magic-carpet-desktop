@@ -25,6 +25,7 @@ thiserror = "2"
 futures = "0.3"
 rand = "0.9"
 lightning-invoice = { version = "0.34", features = ["std"] }
+zip = { version = "8.6.0", default-features = false, features = ["deflate"] }
 
 
 [dev-dependencies]

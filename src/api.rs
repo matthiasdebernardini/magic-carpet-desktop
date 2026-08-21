@@ -17,7 +17,7 @@ pub enum ApiError {
     Decode(String),
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Bounty {
     pub id: String,
     pub issuer_pubkey: String,
@@ -67,7 +67,7 @@ pub struct RawEvent {
     pub content: String,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct AutoPaymentRow {
     #[serde(default)]
     pub state: Option<String>,
@@ -75,7 +75,7 @@ pub struct AutoPaymentRow {
     pub reason: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Claim {
     pub event: RawEvent,
     #[serde(rename = "zapReceipt", default)]

@@ -119,7 +119,7 @@ pub fn data_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(".magic-carpet"))
 }
 
-fn config_path() -> PathBuf {
+pub fn config_path() -> PathBuf {
     directories::ProjectDirs::from("world", "MagicCarpet", "magic-carpet-desktop")
         .map(|d| d.config_dir().to_path_buf())
         .unwrap_or_else(|| PathBuf::from(".magic-carpet"))

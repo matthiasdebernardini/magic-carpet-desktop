@@ -42,6 +42,7 @@ pub enum Screen {
     Onboarding(OnboardStep),
     Home,
     Payments,
+    History,
 }
 
 #[derive(Debug, Clone)]
@@ -78,6 +79,7 @@ pub enum Message {
     BountyLoaded(String, Result<Vec<Claim>, String>),
     CopyNpub,
     CopyReport,
+    ExportBundle,
     RefreshBalance,
     BalanceLoaded(Option<u64>),
 
@@ -89,6 +91,7 @@ pub enum Message {
     PayFinished(Attempt),
     ShowHome,
     ShowPayments,
+    ShowHistory,
 }
 
 /// A kind-39999 the relay showed us. The API applies its own trust filter, so
@@ -174,7 +177,9 @@ impl App {
             seen_claims: HashMap::new(),
             balance_sats: None,
             status: String::new(),
-            events: VecDeque::new(),
+            // Loaded before the first `note`, so a report written one second
+            // after launch still describes the run that produced the bug.
+            events: load_events(&events_path(), EVENT_LOG_CAP),
             nsec_input: Secret::empty(),
             nwc_input: Secret::empty(),
             keys,
@@ -208,8 +213,11 @@ impl App {
     /// the rest, so a report written after the fact still has the run in it.
     fn note(&mut self, message: impl Into<String>) {
         let message = message.into();
-        self.events
-            .push_back((crate::watcher::now(), message.clone()));
+        let at = crate::watcher::now();
+        // Tests drive note() directly; keep them out of the real log file.
+        #[cfg(not(test))]
+        append_event(&events_path(), at, &message);
+        self.events.push_back((at, message.clone()));
         if self.events.len() > EVENT_LOG_CAP {
             self.events.pop_front();
         }
@@ -327,6 +335,61 @@ impl App {
         }
 
         out
+    }
+
+    /// The report plus the four files behind it, zipped into Downloads. The
+    /// report is a summary and the summary is sometimes the wrong one; this is
+    /// the raw material, small enough to attach to a chat message.
+    ///
+    /// SECURITY: same rule as [`Self::report`]. No [`Secret`] may enter this
+    /// bundle, and the one file that is copied from disk verbatim — the config
+    /// — goes through [`redact_json`] first.
+    fn export_bundle(&self) -> Result<String, String> {
+        use std::io::Write as _;
+
+        let dir = directories::UserDirs::new()
+            .and_then(|dirs| dirs.download_dir().map(std::path::Path::to_path_buf))
+            .unwrap_or_else(crate::config::data_dir);
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+
+        let who = self.config.npub.as_deref().map_or_else(
+            || "noid".to_string(),
+            |npub| short8(npub.trim_start_matches("npub1")),
+        );
+        let name = format!(
+            "magic-carpet-{who}-{}.zip",
+            ui::stamp_utc(crate::watcher::now())
+        );
+        let path = dir.join(&name);
+
+        // Read every part before the file is created, so a failure leaves no
+        // half-written zip behind for the user to mail out.
+        let bounties = serde_json::to_string_pretty(&(&self.bounties, &self.claims))
+            .map_err(|e| e.to_string())?;
+        let parts: [(&str, Vec<u8>); 5] = [
+            ("report.md", self.report().into_bytes()),
+            (
+                "events.log",
+                std::fs::read(events_path()).unwrap_or_default(),
+            ),
+            (
+                "payments.json",
+                std::fs::read(crate::config::data_dir().join("payments.json")).unwrap_or_default(),
+            ),
+            ("config.json", redacted_config().into_bytes()),
+            ("bounties.json", bounties.into_bytes()),
+        ];
+
+        let file = std::fs::File::create(&path).map_err(|e| e.to_string())?;
+        let mut zip = zip::ZipWriter::new(file);
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        for (entry, body) in parts {
+            zip.start_file(entry, options).map_err(|e| e.to_string())?;
+            zip.write_all(&body).map_err(|e| e.to_string())?;
+        }
+        zip.finish().map_err(|e| e.to_string())?;
+        Ok(path.display().to_string())
     }
 
     fn api(&self) -> Api {
@@ -715,6 +778,15 @@ impl App {
                 self.note("Report copied. Paste it to Matthias.");
                 return iced::clipboard::write(report);
             }
+            Message::ExportBundle => match self.export_bundle() {
+                Ok(path) => {
+                    self.note(format!("Bundle saved to {path}"));
+                    // The path is the whole point of the message and it is far
+                    // too long to retype, so it goes to the clipboard too.
+                    return iced::clipboard::write(path);
+                }
+                Err(e) => self.note(format!("Could not export: {e}")),
+            },
             Message::RefreshBalance => return self.balance_task(),
             Message::BalanceLoaded(sats) => self.balance_sats = sats,
 
@@ -768,6 +840,7 @@ impl App {
 
             Message::ShowHome => self.screen = Screen::Home,
             Message::ShowPayments => self.screen = Screen::Payments,
+            Message::ShowHistory => self.screen = Screen::History,
         }
         Task::none()
     }
@@ -857,6 +930,7 @@ impl App {
             Screen::Onboarding(step) => ui::onboarding(self, step),
             Screen::Home => ui::home(self),
             Screen::Payments => ui::payments(self),
+            Screen::History => ui::history(self),
         }
     }
 
@@ -897,6 +971,100 @@ impl App {
         )
         .map(Message::Relay)
     }
+}
+
+/// The event log on disk. One line per message, never rotated: a run's worth
+/// of status lines is a few kilobytes.
+fn events_path() -> std::path::PathBuf {
+    crate::config::data_dir().join("events.log")
+}
+
+/// Append `<unix> <message>`. Opened per call rather than held, so the file is
+/// complete on disk the instant the app crashes — which is the run the log was
+/// written for. Every failure is swallowed: a log that cannot be written must
+/// never be the reason the app stops.
+fn append_event(path: &std::path::Path, at: i64, message: &str) {
+    use std::io::Write as _;
+
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    if std::fs::create_dir_all(parent).is_err() {
+        return;
+    }
+    let Ok(mut file) = std::fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(path)
+    else {
+        return;
+    };
+    // One event is one line. A message that wrapped would read back as two.
+    let _ = writeln!(file, "{at} {}", message.replace('\n', " "));
+}
+
+/// The last `limit` lines of the log, oldest first — the same order and shape
+/// `App::events` keeps in memory.
+fn load_events(path: &std::path::Path, limit: usize) -> VecDeque<(i64, String)> {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return VecDeque::new();
+    };
+    let lines: Vec<&str> = raw.lines().filter(|line| !line.trim().is_empty()).collect();
+    lines
+        .iter()
+        .skip(lines.len().saturating_sub(limit))
+        .map(|line| parse_event_line(line))
+        .collect()
+}
+
+/// A line the app did not write, or one from a future format, is kept with an
+/// unknown time rather than dropped. History is worth more than tidiness.
+fn parse_event_line(line: &str) -> (i64, String) {
+    line.split_once(' ').map_or_else(
+        || (0, line.to_string()),
+        |(at, message)| (at.parse().unwrap_or_default(), message.to_string()),
+    )
+}
+
+/// Field names whose value could be a bearer credential. The config is not
+/// supposed to hold any of these — secrets live in the OS keychain — and the
+/// test below asserts that. The redactor exists so the day someone adds one,
+/// the bundle does not quietly start mailing it out.
+const SECRET_FIELD_MARKERS: [&str; 6] = ["nsec", "nwc", "secret", "password", "token", "login"];
+
+/// Drop every field whose name reads like a credential, at any depth.
+fn redact_json(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Object(fields) => {
+            fields.retain(|name, _| !reads_like_a_secret(name));
+            for field in fields.values_mut() {
+                redact_json(field);
+            }
+        }
+        serde_json::Value::Array(items) => items.iter_mut().for_each(redact_json),
+        _ => {}
+    }
+}
+
+fn reads_like_a_secret(name: &str) -> bool {
+    let name = name.to_lowercase();
+    SECRET_FIELD_MARKERS
+        .iter()
+        .any(|marker| name.contains(marker))
+}
+
+/// The config file as it sits on disk, minus anything that reads like a
+/// credential. An unreadable or unparseable config yields an empty entry — the
+/// bundle is still worth sending without it.
+fn redacted_config() -> String {
+    let Ok(raw) = std::fs::read_to_string(crate::config::config_path()) else {
+        return String::new();
+    };
+    let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return String::new();
+    };
+    redact_json(&mut value);
+    serde_json::to_string_pretty(&value).unwrap_or_default()
 }
 
 /// Eight hex characters tell two ids apart and keep a report line readable.
@@ -1054,6 +1222,100 @@ mod tests {
         assert_eq!(app.events.len(), EVENT_LOG_CAP);
         assert_eq!(app.events.front().unwrap().1, "message 10");
         assert_eq!(app.status, format!("message {}", EVENT_LOG_CAP + 9));
+    }
+
+    /// A directory of its own per call, so the tests never race each other and
+    /// never touch the real data dir.
+    fn scratch_log(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "magic-carpet-desktop-{name}-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("events.log");
+        let _ = std::fs::remove_file(&path);
+        path
+    }
+
+    #[test]
+    fn the_event_log_survives_a_restart() {
+        let path = scratch_log("roundtrip");
+        append_event(&path, 1_785_600_780, "Watching the relay.");
+        append_event(&path, 1_785_600_781, "Paid 100 sats.\nsecond line");
+
+        let events = load_events(&path, EVENT_LOG_CAP);
+        assert_eq!(events.len(), 2);
+        assert_eq!(
+            events[0],
+            (1_785_600_780, "Watching the relay.".to_string())
+        );
+        assert_eq!(
+            events[1],
+            (1_785_600_781, "Paid 100 sats. second line".to_string()),
+            "a wrapped message must read back as one event"
+        );
+    }
+
+    #[test]
+    fn loading_the_log_keeps_the_newest_lines_and_survives_a_junk_line() {
+        let path = scratch_log("tail");
+        for n in 0..EVENT_LOG_CAP + 10 {
+            append_event(&path, i64::try_from(n).unwrap(), &format!("message {n}"));
+        }
+        let events = load_events(&path, EVENT_LOG_CAP);
+        assert_eq!(events.len(), EVENT_LOG_CAP);
+        assert_eq!(events.front().unwrap().1, "message 10");
+
+        // A line from a format this build does not know is kept, not dropped.
+        assert_eq!(parse_event_line("garbage"), (0, "garbage".to_string()));
+    }
+
+    #[test]
+    fn a_log_that_cannot_be_written_is_not_an_error() {
+        // The path is a directory, so every open fails. `note` must still work.
+        let dir = std::env::temp_dir().join(format!(
+            "magic-carpet-desktop-unwritable-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        append_event(&dir, 1, "this cannot be written anywhere");
+        assert!(load_events(&dir, EVENT_LOG_CAP).is_empty());
+    }
+
+    #[test]
+    fn the_bundle_redacts_anything_that_reads_like_a_credential() {
+        let mut planted: serde_json::Value = serde_json::from_str(
+            r#"{
+                "relay_url": "wss://magic-carpet.brainstorm.world/relay",
+                "nwc_uri": "nostr+walletconnect://ab?relay=wss://r&secret=deadbeefcafe",
+                "npub": "npub1su7gycf",
+                "wallet": {"walletPassword": "hunter2", "username": "carpetab12cd"},
+                "sessions": [{"apiToken": "t0ps3cret"}]
+            }"#,
+        )
+        .unwrap();
+        redact_json(&mut planted);
+        let printed = serde_json::to_string(&planted).unwrap();
+
+        assert!(!printed.contains("nwc_uri"), "{printed}");
+        assert!(!printed.contains("deadbeef"), "{printed}");
+        assert!(!printed.contains("hunter2"), "{printed}");
+        assert!(!printed.contains("t0ps3cret"), "{printed}");
+        // The non-secret half of the file must survive; a bundle of nothing
+        // helps nobody.
+        assert!(printed.contains("relay_url"), "{printed}");
+        assert!(printed.contains("npub1su7gycf"), "{printed}");
+        assert!(printed.contains("carpetab12cd"), "{printed}");
+    }
+
+    #[test]
+    fn the_real_config_carries_nothing_the_redactor_has_to_remove() {
+        // Secrets live in the OS keychain, and this asserts it rather than
+        // trusting it. A new config field named like a credential fails here.
+        let mut config = serde_json::to_value(Config::default()).unwrap();
+        let before = config.clone();
+        redact_json(&mut config);
+        assert_eq!(config, before, "a config field now reads like a secret");
     }
 
     #[test]
