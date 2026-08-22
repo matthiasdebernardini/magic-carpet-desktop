@@ -60,24 +60,27 @@ fn main() -> iced::Result {
         // cannot be made, `claim_instance` reports the real reason below.
         let _ = std::fs::create_dir_all(parent);
     }
+    // ponytail: no dialog crate is a dependency, so the refusals below reach
+    // only a terminal or the system log. Started from Finder, the app simply
+    // does not open.
     match claim_instance(&path) {
         Instance::Only(file) => {
             let _ = INSTANCE_LOCK.set(file);
         }
         Instance::AlreadyRunning => {
-            // ponytail: no dialog crate is a dependency, so this line only
-            // reaches a terminal or the system log. Started from Finder, the
-            // second copy just does not open.
             eprintln!("Magic Carpet is already running.");
             std::process::exit(1);
         }
-        // The lock catches an accidental second launch; it is not a reason to
-        // refuse to start. Name what went wrong and carry on.
+        // Fail closed. The lock is the only thing between two copies and a
+        // double payment, and a data dir this app cannot write is one it
+        // cannot write the payment log to either. Neither is safe for
+        // something that spends money unattended.
         Instance::Unknown(error) => {
             eprintln!(
-                "could not take the single-instance lock at {}: {error}",
+                "Magic Carpet cannot start: no single-instance lock at {} ({error})",
                 path.display()
             );
+            std::process::exit(1);
         }
     }
 
@@ -95,10 +98,8 @@ mod tests {
 
     #[test]
     fn a_second_copy_cannot_take_the_instance_lock() {
-        let path = std::env::temp_dir().join(format!(
-            "magic-carpet-instance-{}.lock",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("magic-carpet-instance-{}.lock", std::process::id()));
         let _ = std::fs::remove_file(&path);
 
         let Instance::Only(held) = claim_instance(&path) else {

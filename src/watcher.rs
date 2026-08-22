@@ -14,6 +14,7 @@ use nostr_sdk::prelude::*;
 use crate::api::{Api, Bounty};
 use crate::ledger::{Ledger, PayState, Record};
 use crate::pay::{LightningPayer, NwcPayer, PayError};
+use crate::relay::FeedHealth;
 use crate::secrets::Secret;
 use crate::zap;
 
@@ -65,17 +66,31 @@ pub async fn pay_claim(
     //    spent state means the sats may already be gone.
     // The guard is scoped to this block on purpose: a MutexGuard alive across
     // an await would make this future !Send and iced could not run it.
-    let Ok(recorded) = ledger
-        .lock()
-        .map(|l| l.get(&claim_address).map(|r| r.state))
-    else {
+    let Ok((by_address, by_event)) = ledger.lock().map(|l| {
+        (
+            l.get(&claim_address).map(|r| r.state),
+            // The claim address has changed shape once, so a payment made
+            // before that change is filed under a key this one can never
+            // match. The claim event id is stable across the rename.
+            l.spent_state_for_event(&claim_event_id),
+        )
+    }) else {
         // A poisoned log cannot prove this claim is unpaid, so it is not paid.
         return done(PayState::Failed, "the payment log is unreadable".into());
     };
-    if let Some(state) = recorded
+    if let Some(state) = by_address
         && state.spent()
     {
         return done(state, format!("already {} locally", state.label()));
+    }
+    if let Some(state) = by_event {
+        return done(
+            state,
+            format!(
+                "already {} locally, under an earlier claim address",
+                state.label()
+            ),
+        );
     }
 
     // 2. Never pay yourself. Must run before the rank check: rank(x, x) is 100.
@@ -139,12 +154,24 @@ pub async fn pay_claim(
     };
     // A dead provider feed is an infrastructure fact, not a judgment on this
     // claimant. Refuse with the real reason — and without a ledger record, so
-    // payment resumes on its own once the provider publishes again.
-    if !crate::relay::provider_feed_alive(&ctx.client, &rank_author).await {
-        return done(
-            PayState::Blocked,
-            "the rank provider has published no score in 30 days; not trusting any".into(),
-        );
+    // payment resumes on its own once the feed can be read again.
+    match crate::relay::provider_feed_health(&ctx.client, &rank_author).await {
+        FeedHealth::Alive => {}
+        FeedHealth::Silent => {
+            return done(
+                PayState::Blocked,
+                "the rank provider has published no score in 30 days; not trusting any".into(),
+            );
+        }
+        // Our relay went quiet, which says nothing about the provider. Naming
+        // them here would accuse them of something we never observed.
+        FeedHealth::Unreadable => {
+            return done(
+                PayState::Blocked,
+                "could not read the rank provider's feed from the relay; not trusting any rank"
+                    .into(),
+            );
+        }
     }
     let Ok(claimant_pk) = PublicKey::from_hex(&claimant_hex) else {
         return done(PayState::Failed, "claimant pubkey is not valid hex".into());

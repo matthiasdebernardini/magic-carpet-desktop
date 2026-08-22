@@ -87,6 +87,17 @@ struct LedgerFile {
 pub struct Ledger {
     path: PathBuf,
     by_address: HashMap<String, Record>,
+    /// Claim event id to the addresses filed under it. The claim address has
+    /// changed shape once already — payments made before the identity became
+    /// `39999:<claimant>:<d>` are filed under the old `z` coordinate and would
+    /// never be found by the new key. The event id never changes, so it is the
+    /// second way to see that the sats are already gone.
+    ///
+    /// This holds addresses, not records, so `by_address` stays the only copy
+    /// of a record and the two can never drift. An address removed by
+    /// `clear_blocked` leaves a dangling pointer here, which is harmless: the
+    /// lookup resolves through `by_address` and finds nothing.
+    by_event_id: HashMap<String, Vec<String>>,
 }
 
 impl Ledger {
@@ -96,16 +107,49 @@ impl Ledger {
             .ok()
             .and_then(|raw| serde_json::from_str(&raw).ok())
             .unwrap_or_default();
-        let by_address = file
-            .records
-            .into_iter()
-            .map(|r| (r.claim_address.clone(), r))
-            .collect();
-        Self { path, by_address }
+        Self::from_records(path, file.records)
+    }
+
+    /// The one place both indexes are built, so `load` and the tests cannot
+    /// disagree about what a loaded ledger looks like.
+    fn from_records(path: PathBuf, records: Vec<Record>) -> Self {
+        let mut ledger = Self {
+            path,
+            by_address: HashMap::new(),
+            by_event_id: HashMap::new(),
+        };
+        for record in records {
+            ledger.index(record);
+        }
+        ledger
+    }
+
+    fn index(&mut self, record: Record) {
+        let addresses = self
+            .by_event_id
+            .entry(record.claim_event_id.clone())
+            .or_default();
+        if !addresses.contains(&record.claim_address) {
+            addresses.push(record.claim_address.clone());
+        }
+        self.by_address.insert(record.claim_address.clone(), record);
     }
 
     pub fn get(&self, claim_address: &str) -> Option<&Record> {
         self.by_address.get(claim_address)
+    }
+
+    /// The spent state of any record for this claim event, whatever address it
+    /// is filed under. This can only ever refuse a payment that `get` would
+    /// have allowed, never allow one it would have refused.
+    pub fn spent_state_for_event(&self, claim_event_id: &str) -> Option<PayState> {
+        self.by_event_id
+            .get(claim_event_id)
+            .into_iter()
+            .flatten()
+            .filter_map(|address| self.by_address.get(address))
+            .map(|record| record.state)
+            .find(|state| state.spent())
     }
 
     /// Newest first, for the payments view.
@@ -116,7 +160,7 @@ impl Ledger {
     }
 
     pub fn upsert(&mut self, record: Record) -> std::io::Result<()> {
-        self.by_address.insert(record.claim_address.clone(), record);
+        self.index(record);
         self.flush()
     }
 
@@ -289,15 +333,10 @@ mod tests {
     use super::*;
 
     fn ledger_with(records: Vec<Record>) -> Ledger {
-        Ledger {
-            path: std::env::temp_dir()
-                .join("magic-carpet-desktop-tests")
-                .join(format!("ledger-{}.json", std::process::id())),
-            by_address: records
-                .into_iter()
-                .map(|r| (r.claim_address.clone(), r))
-                .collect(),
-        }
+        let path = std::env::temp_dir()
+            .join("magic-carpet-desktop-tests")
+            .join(format!("ledger-{}.json", std::process::id()));
+        Ledger::from_records(path, records)
     }
 
     fn record(address: &str, sats: u64, state: PayState, created_at: i64) -> Record {
@@ -386,6 +425,46 @@ mod tests {
             ledger.reserve(record("b", 600, PayState::Due, now), 1_000, 1_000, now),
             Ok(())
         );
+    }
+
+    #[test]
+    fn a_payment_under_an_earlier_claim_address_still_blocks_this_one() {
+        // Records written before the claim identity became
+        // 39999:<claimant>:<d> are filed under the old z-coordinate key and
+        // will never match the new address. The claim event id did not change,
+        // so it is what proves the sats are already gone. Without this the
+        // claim would get fresh budget and be paid a second time.
+        let now = 1_000_000;
+        let mut old = record("39999:cc:30003:aa:list", 600, PayState::Paid, now);
+        old.claim_event_id = "the-same-claim-event".into();
+        let ledger = ledger_with(vec![old]);
+
+        let new_address = "39999:cc:bongo-java-1a2b3c4d";
+        assert!(
+            ledger.get(new_address).is_none(),
+            "the new address must not match the old record; that is the bug"
+        );
+        assert_eq!(
+            ledger.spent_state_for_event("the-same-claim-event"),
+            Some(PayState::Paid),
+            "the event id must still find the payment"
+        );
+        assert_eq!(
+            ledger.spent_state_for_event("some-other-claim-event"),
+            None,
+            "an unrelated claim is not blocked"
+        );
+    }
+
+    #[test]
+    fn an_unspent_record_does_not_block_its_own_claim_event() {
+        // Only spent states hold a reward slot. A failed attempt must stay
+        // retryable, or a transient LNURL error would be final.
+        let now = 1_000_000;
+        let mut failed = record("39999:cc:old", 600, PayState::Failed, now);
+        failed.claim_event_id = "retryable".into();
+        let ledger = ledger_with(vec![failed]);
+        assert_eq!(ledger.spent_state_for_event("retryable"), None);
     }
 
     #[test]

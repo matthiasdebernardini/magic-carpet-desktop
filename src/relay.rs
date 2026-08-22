@@ -114,15 +114,24 @@ pub async fn fetch_rank(
     subject: &PublicKey,
 ) -> Option<u64> {
     // The subject lives in the `d` tag — that is what makes a kind-30382
-    // replaceable per subject — so the query filters on `#d`, not `#p`.
-    // Brainstorm publishes no `p` tag at all; a `#p` filter matches nothing.
-    let filter = Filter::new()
+    // replaceable per subject — and Brainstorm publishes no `p` tag at all, so
+    // a `#p` filter alone matches nothing there. Other providers key on `p`
+    // instead. Both filters go out in the one request and the relay returns
+    // the union; `fetch_events` yields a set, so an event matching both
+    // arrives once. Nothing here is trusted: every event is still verified
+    // after the fetch.
+    let by_identifier = Filter::new()
         .kind(Kind::Custom(SCORE_KIND))
         .author(*rank_author)
         .identifier(subject.to_hex())
         .limit(8);
+    let by_pubkey = Filter::new()
+        .kind(Kind::Custom(SCORE_KIND))
+        .author(*rank_author)
+        .pubkey(*subject)
+        .limit(8);
     let events: Vec<Event> = client
-        .fetch_events(filter)
+        .fetch_events([by_identifier, by_pubkey])
         .timeout(Duration::from_secs(15))
         .await
         .ok()?
@@ -131,28 +140,55 @@ pub async fn fetch_rank(
     rank_from_scores(&events, rank_author, subject)
 }
 
+/// What the provider's feed says about itself. `Silent` and `Unreadable` both
+/// refuse a payment, but they are not the same fact and must not be reported
+/// as if they were.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FeedHealth {
+    /// The provider published inside the window.
+    Alive,
+    /// The relay answered, and the provider has published nothing for a month.
+    Silent,
+    /// The relay could not be asked. This says nothing about the provider.
+    Unreadable,
+}
+
 /// Newest event from the provider, any subject. Providers republish only
 /// changed scores, so one old score is not staleness — but a provider that has
 /// published nothing at all for a month is a dead feed, and no score from it
 /// should authorize a payment (Trusted Assertions § Replacement: freshness is
 /// judged at the level of the whole set, never per event).
-pub async fn provider_feed_alive(client: &Client, rank_author: &PublicKey) -> bool {
+pub async fn provider_feed_health(client: &Client, rank_author: &PublicKey) -> FeedHealth {
     let filter = Filter::new()
         .kind(Kind::Custom(SCORE_KIND))
         .author(*rank_author)
         .limit(1);
-    let newest = client
+    let Ok(events) = client
         .fetch_events(filter)
         .timeout(Duration::from_secs(15))
         .await
-        .ok()
-        .and_then(|events| events.into_iter().map(|e| e.created_at).max());
-    feed_is_alive(newest, Timestamp::now())
+    else {
+        // A timeout or a dropped socket is our failure, not the provider's.
+        // Folding it into "published nothing in 30 days" would put our own
+        // network trouble in the user's log as someone else's fault.
+        return FeedHealth::Unreadable;
+    };
+    feed_health(
+        events.into_iter().map(|e| e.created_at).max(),
+        Timestamp::now(),
+    )
 }
 
 /// Split out from the network call so the trust rules can be tested.
-pub fn feed_is_alive(newest: Option<Timestamp>, now: Timestamp) -> bool {
-    newest.is_some_and(|at| now.as_secs().saturating_sub(at.as_secs()) <= MAX_FEED_SILENCE_SECONDS)
+pub fn feed_health(newest: Option<Timestamp>, now: Timestamp) -> FeedHealth {
+    match newest {
+        Some(at) if now.as_secs().saturating_sub(at.as_secs()) <= MAX_FEED_SILENCE_SECONDS => {
+            FeedHealth::Alive
+        }
+        // No events at all counts as silent: the relay answered and held
+        // nothing from this provider.
+        _ => FeedHealth::Silent,
+    }
 }
 
 /// Pick the newest score, then read its rank.
@@ -165,7 +201,7 @@ pub fn feed_is_alive(newest: Option<Timestamp>, now: Timestamp) -> bool {
 ///
 /// No age filter here: a TA is current until replaced or deleted, and reading
 /// an old `created_at` as staleness is exactly what the spec forbids. Dead
-/// feeds are handled by `provider_feed_alive`.
+/// feeds are handled by `provider_feed_health`.
 pub fn rank_from_scores(
     events: &[Event],
     rank_author: &PublicKey,
@@ -196,12 +232,31 @@ pub fn rank_from_score_event(
         return None;
     }
     // The score must name this subject, otherwise a high rank for someone else
-    // would authorize a payment. Brainstorm names the subject in the `d` tag;
-    // a `p` tag also counts for providers that use it instead.
-    let names_subject = event.tags.iter().map(|t| t.as_slice()).any(|t| {
-        matches!(t.first().map(String::as_str), Some("d") | Some("p"))
-            && t.get(1) == Some(&subject.to_hex())
-    });
+    // would authorize a payment.
+    //
+    // The `d` tag is the subject of a replaceable per-subject score, so when
+    // the event has one it decides alone: an event with `d`=A and `p`=B is A's
+    // score and must not also pay B. Accepting either tag let one signed event
+    // authorize two people. Only a provider that publishes no `d` at all falls
+    // back to `p`.
+    let tag_values = |name: &str| -> Vec<&str> {
+        event
+            .tags
+            .iter()
+            .map(|t| t.as_slice())
+            .filter(|t| t.first().map(String::as_str) == Some(name))
+            .filter_map(|t| t.get(1).map(String::as_str))
+            .collect()
+    };
+    let subject_hex = subject.to_hex();
+    let subjects = tag_values("d");
+    let names_subject = if subjects.is_empty() {
+        tag_values("p").contains(&subject_hex.as_str())
+    } else {
+        // Exactly one, like any addressable event. Two `d` tags name no single
+        // subject, so the event authorizes nobody.
+        matches!(subjects.as_slice(), [only] if *only == subject_hex)
+    };
     if !names_subject {
         return None;
     }
@@ -345,6 +400,37 @@ mod tests {
     }
 
     #[test]
+    fn one_score_cannot_name_two_people() {
+        // d=A, p=B, signed by the rank author. The `d` tag is what makes a
+        // kind-30382 replaceable per subject, so this is A's score. Counting
+        // the `p` tag too would let one signed event authorize a payment to
+        // somebody the provider never scored.
+        let author = Keys::generate();
+        let scored = Keys::generate().public_key();
+        let bystander = Keys::generate().public_key();
+        let event = EventBuilder::new(Kind::Custom(SCORE_KIND), "")
+            .tags([
+                Tag::parse(vec!["d".to_string(), scored.to_hex()]).unwrap(),
+                Tag::parse(vec!["p".to_string(), bystander.to_hex()]).unwrap(),
+                Tag::parse(vec!["rank".to_string(), "90".to_string()]).unwrap(),
+            ])
+            .custom_created_at(Timestamp::now())
+            .finalize(&author)
+            .unwrap();
+
+        assert_eq!(
+            rank_from_score_event(&event, &author.public_key(), &scored),
+            Some(90),
+            "the d tag names the subject this score is for"
+        );
+        assert_eq!(
+            rank_from_score_event(&event, &author.public_key(), &bystander),
+            None,
+            "the p tag must not make this a score for someone else"
+        );
+    }
+
+    #[test]
     fn a_demotion_is_not_undone_by_an_older_score() {
         let author = Keys::generate();
         let subject = Keys::generate().public_key();
@@ -384,19 +470,26 @@ mod tests {
     #[test]
     fn a_provider_is_dead_only_when_the_whole_feed_is_silent() {
         let now = Timestamp::now();
-        assert!(
-            feed_is_alive(Some(now - 3_600u64), now),
-            "published an hour ago: alive"
+        assert_eq!(
+            feed_health(Some(now - 3_600u64), now),
+            FeedHealth::Alive,
+            "published an hour ago"
         );
-        assert!(
-            feed_is_alive(Some(now - (MAX_FEED_SILENCE_SECONDS - 60)), now),
-            "just inside the window: alive"
+        assert_eq!(
+            feed_health(Some(now - (MAX_FEED_SILENCE_SECONDS - 60)), now),
+            FeedHealth::Alive,
+            "just inside the window"
         );
-        assert!(
-            !feed_is_alive(Some(now - (MAX_FEED_SILENCE_SECONDS + 60)), now),
-            "a month of silence: dead feed"
+        assert_eq!(
+            feed_health(Some(now - (MAX_FEED_SILENCE_SECONDS + 60)), now),
+            FeedHealth::Silent,
+            "a month of silence"
         );
-        assert!(!feed_is_alive(None, now), "no events at all: dead feed");
+        assert_eq!(
+            feed_health(None, now),
+            FeedHealth::Silent,
+            "the relay answered and held nothing from this provider"
+        );
     }
 
     #[test]

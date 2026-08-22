@@ -62,7 +62,7 @@ release stages — see the canonical map,
 
 ## Build and run
 
-Rust 1.88 or newer.
+Rust 1.89 or newer.
 
 ```sh
 git clone <this repo>
