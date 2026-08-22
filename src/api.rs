@@ -7,6 +7,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::relay::CLAIM_KIND;
+
 #[derive(thiserror::Error, Debug)]
 pub enum ApiError {
     #[error("http error: {0}")]
@@ -62,9 +64,36 @@ impl Bounty {
 pub struct RawEvent {
     pub id: String,
     pub pubkey: String,
+    #[serde(default)]
+    pub kind: Option<u16>,
+    #[serde(default)]
+    pub tags: Vec<Vec<String>>,
     /// What the claimant submitted. Worth showing next to the payment state.
     #[serde(default)]
     pub content: String,
+}
+
+impl RawEvent {
+    /// The same stable identity `relay::claim_address` reads off a live event,
+    /// rebuilt from the API's copy of the claim. Same rules: a kind-39999 with
+    /// exactly one non-empty `z` tag, or it is not a claim.
+    fn claim_address(&self) -> Option<String> {
+        if self.kind != Some(CLAIM_KIND) {
+            return None;
+        }
+        let coordinates: Vec<&str> = self
+            .tags
+            .iter()
+            .filter(|t| t.first().map(String::as_str) == Some("z"))
+            .filter_map(|t| t.get(1).map(String::as_str))
+            .collect();
+        match coordinates.as_slice() {
+            [coordinate] if !coordinate.is_empty() => {
+                Some(format!("{CLAIM_KIND}:{}:{coordinate}", self.pubkey))
+            }
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -105,6 +134,15 @@ impl Claim {
 
     pub fn is_payable(&self) -> bool {
         self.payment_status.as_deref() == Some("payable")
+    }
+
+    /// The server's `claimAddress` when it sends one. The v0.1 server does not
+    /// yet, and a payable claim silently skipped over a missing field is the
+    /// exact failure this app exists to remove, so derive it from the event.
+    pub fn effective_address(&self) -> Option<String> {
+        self.claim_address
+            .clone()
+            .or_else(|| self.event.claim_address())
     }
 }
 
@@ -262,5 +300,40 @@ mod tests {
         .unwrap();
         assert_eq!(b.min_rank(2), 2);
         assert!(!b.server_auto_pay());
+    }
+
+    #[test]
+    fn a_payable_claim_without_a_server_address_derives_the_stable_identity() {
+        let raw = r#"{
+            "event": {"id":"a","pubkey":"b","kind":39999,"tags":[["d","x"],["z","39998:aa:list"]],"content":""},
+            "paymentStatus": "payable",
+            "paymentAmountSats": 10
+        }"#;
+        let claim: Claim = serde_json::from_str(raw).unwrap();
+        assert_eq!(
+            claim.effective_address().as_deref(),
+            Some("39999:b:39998:aa:list")
+        );
+    }
+
+    #[test]
+    fn the_servers_claim_address_wins_when_present() {
+        let raw = r#"{
+            "event": {"id":"a","pubkey":"b","kind":39999,"tags":[["z","39998:aa:list"]],"content":""},
+            "claimAddress": "server-said-this",
+            "paymentStatus": "payable"
+        }"#;
+        let claim: Claim = serde_json::from_str(raw).unwrap();
+        assert_eq!(claim.effective_address().as_deref(), Some("server-said-this"));
+    }
+
+    #[test]
+    fn a_claim_with_two_z_tags_derives_no_address() {
+        let raw = r#"{
+            "event": {"id":"a","pubkey":"b","kind":39999,"tags":[["z","39998:aa:one"],["z","39998:aa:two"]],"content":""},
+            "paymentStatus": "payable"
+        }"#;
+        let claim: Claim = serde_json::from_str(raw).unwrap();
+        assert_eq!(claim.effective_address(), None);
     }
 }

@@ -259,7 +259,7 @@ impl App {
                 if !claim.is_payable() || claim.already_handled() {
                     continue;
                 }
-                let Some(address) = claim.claim_address.clone() else {
+                let Some(address) = claim.effective_address() else {
                     continue;
                 };
                 if self.in_flight.contains(&address) {

@@ -187,12 +187,12 @@ fn bounty_card<'a>(app: &'a App, bounty: &'a crate::api::Bounty) -> Element<'a, 
     ]
     .spacing(4);
 
-    let listed: Vec<&str> = app
+    let listed: Vec<String> = app
         .claims
         .get(&bounty.id)
         .into_iter()
         .flatten()
-        .filter_map(|c| c.claim_address.as_deref())
+        .filter_map(|c| c.effective_address())
         .collect();
     for claim in app.claims.get(&bounty.id).into_iter().flatten() {
         card = card.push(text(claim_line(app, claim)).size(12));
@@ -202,7 +202,7 @@ fn bounty_card<'a>(app: &'a App, bounty: &'a crate::api::Bounty) -> Element<'a, 
     // relay showed us that the API left out is a gated claim. Say why.
     let min_rank = bounty.min_rank(app.config.min_rank_default);
     for (address, seen) in app.seen_claims.get(&bounty.id).into_iter().flatten() {
-        if listed.contains(&address.as_str()) {
+        if listed.contains(address) {
             continue;
         }
         let line = match seen.rank {
@@ -237,9 +237,8 @@ fn claim_line(app: &App, claim: &crate::api::Claim) -> String {
         format!(" \"{what}\"")
     };
     let local = claim
-        .claim_address
-        .as_deref()
-        .and_then(|address| app.ledger.lock().ok()?.get(address).cloned());
+        .effective_address()
+        .and_then(|address| app.ledger.lock().ok()?.get(&address).cloned());
 
     match local {
         Some(record) => {
