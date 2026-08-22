@@ -56,6 +56,9 @@ claim events in the
 (deployment conventions live in the tapestry `protocols/` drafts), and rank scores
 in the
 [Trusted Assertions consumer spec](https://github.com/NosFabrica/protocols/blob/main/specs/trusted-assertions.md).
+For the estate behind those specs — organizations, repositories, deployments, and
+release stages — see the canonical map,
+[ECOSYSTEM.md](https://github.com/NosFabrica/protocols/blob/main/ECOSYSTEM.md).
 
 ## Build and run
 
