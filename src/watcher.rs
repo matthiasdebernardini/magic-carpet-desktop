@@ -137,6 +137,15 @@ pub async fn pay_claim(
             "no rank author configured, so no claim can be trusted".into(),
         );
     };
+    // A dead provider feed is an infrastructure fact, not a judgment on this
+    // claimant. Refuse with the real reason — and without a ledger record, so
+    // payment resumes on its own once the provider publishes again.
+    if !crate::relay::provider_feed_alive(&ctx.client, &rank_author).await {
+        return done(
+            PayState::Blocked,
+            "the rank provider has published no score in 30 days; not trusting any".into(),
+        );
+    }
     let Ok(claimant_pk) = PublicKey::from_hex(&claimant_hex) else {
         return done(PayState::Failed, "claimant pubkey is not valid hex".into());
     };
