@@ -466,7 +466,7 @@ impl App {
                 .flatten()
                 .filter(|c| c.is_payable() && !c.already_handled());
             for claim in payable {
-                let Some(address) = claim.claim_address.clone() else {
+                let Some(address) = claim.effective_address() else {
                     continue;
                 };
                 if self.in_flight.contains(&address) {
