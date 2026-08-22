@@ -75,21 +75,22 @@ pub struct RawEvent {
 
 impl RawEvent {
     /// The same stable identity `relay::claim_address` reads off a live event,
-    /// rebuilt from the API's copy of the claim. Same rules: a kind-39999 with
-    /// exactly one non-empty `z` tag, or it is not a claim.
+    /// rebuilt from the API's copy of the claim: the addressable coordinate
+    /// `39999:<claimant>:<d>`. Same rules: a kind-39999 with exactly one
+    /// non-empty `d` tag, or it is not a claim.
     fn claim_address(&self) -> Option<String> {
         if self.kind != Some(CLAIM_KIND) {
             return None;
         }
-        let coordinates: Vec<&str> = self
+        let items: Vec<&str> = self
             .tags
             .iter()
-            .filter(|t| t.first().map(String::as_str) == Some("z"))
+            .filter(|t| t.first().map(String::as_str) == Some("d"))
             .filter_map(|t| t.get(1).map(String::as_str))
             .collect();
-        match coordinates.as_slice() {
-            [coordinate] if !coordinate.is_empty() => {
-                Some(format!("{CLAIM_KIND}:{}:{coordinate}", self.pubkey))
+        match items.as_slice() {
+            [item] if !item.is_empty() => {
+                Some(format!("{CLAIM_KIND}:{}:{item}", self.pubkey))
             }
             _ => None,
         }
@@ -310,10 +311,7 @@ mod tests {
             "paymentAmountSats": 10
         }"#;
         let claim: Claim = serde_json::from_str(raw).unwrap();
-        assert_eq!(
-            claim.effective_address().as_deref(),
-            Some("39999:b:39998:aa:list")
-        );
+        assert_eq!(claim.effective_address().as_deref(), Some("39999:b:x"));
     }
 
     #[test]
@@ -328,9 +326,9 @@ mod tests {
     }
 
     #[test]
-    fn a_claim_with_two_z_tags_derives_no_address() {
+    fn a_claim_with_two_d_tags_derives_no_address() {
         let raw = r#"{
-            "event": {"id":"a","pubkey":"b","kind":39999,"tags":[["z","39998:aa:one"],["z","39998:aa:two"]],"content":""},
+            "event": {"id":"a","pubkey":"b","kind":39999,"tags":[["d","one"],["d","two"]],"content":""},
             "paymentStatus": "payable"
         }"#;
         let claim: Claim = serde_json::from_str(raw).unwrap();

@@ -29,23 +29,27 @@ pub enum RelayError {
     Profile(String),
 }
 
-/// The stable identity of a claim, matching the server's `claim_address`.
-/// Kind-39999 is replaceable, so the event id alone is not an identity.
+/// The stable identity of a claim: its addressable coordinate,
+/// `39999:<claimant>:<d>`. Kind-39999 is replaceable, so the event id alone is
+/// not an identity — but the `d` tag names the claimed item, so one claimant
+/// adding a second item to the same list is a second claim, not a replacement.
+/// Keying on the list (`z`) instead would make every item after the first look
+/// already paid.
 pub fn claim_address(event: &Event) -> Option<String> {
     if event.kind.as_u16() != CLAIM_KIND {
         return None;
     }
-    let coordinates: Vec<&str> = event
+    let items: Vec<&str> = event
         .tags
         .iter()
         .map(|t| t.as_slice())
-        .filter(|t| t.first().map(String::as_str) == Some("z"))
+        .filter(|t| t.first().map(String::as_str) == Some("d"))
         .filter_map(|t| t.get(1).map(String::as_str))
         .collect();
-    // Exactly one, per stableClaimAddress. Two `z` tags is not a claim.
-    match coordinates.as_slice() {
-        [coordinate] if !coordinate.is_empty() => Some(format!(
-            "{CLAIM_KIND}:{}:{coordinate}",
+    // Exactly one, like any addressable event. Two `d` tags is not a claim.
+    match items.as_slice() {
+        [item] if !item.is_empty() => Some(format!(
+            "{CLAIM_KIND}:{}:{item}",
             event.pubkey.to_hex()
         )),
         _ => None,
@@ -396,32 +400,46 @@ mod tests {
     }
 
     #[test]
-    fn claim_address_matches_the_servers_stable_identity() {
+    fn claim_address_is_the_claims_addressable_coordinate() {
         let keys = Keys::generate();
         let event = EventBuilder::new(Kind::Custom(CLAIM_KIND), "Nashville")
-            .tags([Tag::parse(vec!["z".to_string(), "30003:aa:list".to_string()]).unwrap()])
+            .tags([
+                Tag::parse(vec!["d".to_string(), "bongo-java-1a2b3c4d".to_string()]).unwrap(),
+                Tag::parse(vec!["z".to_string(), "30003:aa:list".to_string()]).unwrap(),
+            ])
             .finalize(&keys)
             .unwrap();
         assert_eq!(
             claim_address(&event),
             Some(format!(
-                "39999:{}:30003:aa:list",
+                "39999:{}:bongo-java-1a2b3c4d",
                 keys.public_key().to_hex()
             ))
         );
 
-        // Two z tags is not a claim, matching stableClaimAddress.
+        // Two items by one claimant on one list are two claims with two
+        // addresses. Keying on the list would mark the second already paid.
+        let second = EventBuilder::new(Kind::Custom(CLAIM_KIND), "Memphis")
+            .tags([
+                Tag::parse(vec!["d".to_string(), "eight-and-sand-5e6f7a8b".to_string()]).unwrap(),
+                Tag::parse(vec!["z".to_string(), "30003:aa:list".to_string()]).unwrap(),
+            ])
+            .finalize(&keys)
+            .unwrap();
+        assert_ne!(claim_address(&event), claim_address(&second));
+
+        // Two d tags is not a claim.
         let ambiguous = EventBuilder::new(Kind::Custom(CLAIM_KIND), "")
             .tags([
-                Tag::parse(vec!["z".to_string(), "30003:aa:one".to_string()]).unwrap(),
-                Tag::parse(vec!["z".to_string(), "30003:aa:two".to_string()]).unwrap(),
+                Tag::parse(vec!["d".to_string(), "one".to_string()]).unwrap(),
+                Tag::parse(vec!["d".to_string(), "two".to_string()]).unwrap(),
             ])
             .finalize(&keys)
             .unwrap();
         assert_eq!(claim_address(&ambiguous), None);
 
         let wrong_kind = EventBuilder::new(Kind::TextNote, "")
-            .tags([Tag::parse(vec!["z".to_string(), "30003:aa:list".to_string()]).unwrap()])
+            .tags([Tag::parse(vec!["d".to_string(), "bongo-java-1a2b3c4d".to_string()]).unwrap()])
             .finalize(&keys)
             .unwrap();
         assert_eq!(claim_address(&wrong_kind), None);

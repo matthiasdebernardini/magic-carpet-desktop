@@ -57,9 +57,9 @@ impl PayState {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Record {
     pub claim_event_id: String,
-    /// `39999:<claimant>:<list_coordinate>` — the server's stable identity for
-    /// a claim. Kind-39999 is replaceable, so the event id alone would let a
-    /// replaced claim open a second reward.
+    /// `39999:<claimant>:<d>` — the claim's addressable coordinate. Kind-39999
+    /// is replaceable, so the event id alone would let a replaced claim open a
+    /// second reward; the `d` tag keeps two items by one claimant distinct.
     pub claim_address: String,
     pub bounty_id: String,
     pub claimant_pubkey: String,
