@@ -172,7 +172,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
+          # Pinned, not `ubuntu-latest`: the glibc the runner builds against
+          # is the floor the binary needs to run. 24.04 raises that floor to
+          # 2.39 and the binary will not start on Ubuntu 22.04 LTS.
+          - os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
           - os: windows-latest
             target: x86_64-pc-windows-msvc

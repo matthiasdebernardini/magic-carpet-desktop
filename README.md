@@ -36,9 +36,9 @@ Anyway** entry appears only after macOS has blocked a launch attempt.
 ## Download (Linux)
 
 The release also ships `magic-carpet-desktop-x86_64-unknown-linux-gnu`. It is
-built on Ubuntu 24.04 runners and needs glibc 2.39 or newer — Ubuntu 24.04+ or
-equivalent. On older systems (Ubuntu 22.04 LTS included) the loader refuses to
-start it; build from source instead (below).
+built on Ubuntu 22.04 runners and needs glibc 2.35 or newer — Ubuntu 22.04 LTS
+or equivalent. On anything older the loader refuses to start it; build from
+source instead (below).
 
 ## What it does
 
