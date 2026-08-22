@@ -15,9 +15,11 @@ pub const CLAIM_KIND: u16 = 39999;
 pub const SCORE_KIND: u16 = 30382;
 /// NIP-57 zap receipt. Decoration on a payment that already settled.
 pub const RECEIPT_KIND: u16 = 9735;
-/// How old a kind-30382 may be and still describe someone's standing today.
-/// ponytail: one fixed window, not per-bounty.
-pub const MAX_SCORE_AGE_SECONDS: u64 = 30 * 24 * 60 * 60;
+/// How long the provider's whole feed may be silent before it is a dead feed.
+/// Age of any single score means nothing — providers republish only changed
+/// scores (Trusted Assertions § Replacement) — so freshness is judged at the
+/// feed level only. ponytail: one fixed window, not per-bounty.
+pub const MAX_FEED_SILENCE_SECONDS: u64 = 30 * 24 * 60 * 60;
 
 #[derive(thiserror::Error, Debug)]
 pub enum RelayError {
@@ -126,7 +128,31 @@ pub async fn fetch_rank(
         .ok()?
         .into_iter()
         .collect();
-    rank_from_scores(&events, rank_author, subject, Timestamp::now())
+    rank_from_scores(&events, rank_author, subject)
+}
+
+/// Newest event from the provider, any subject. Providers republish only
+/// changed scores, so one old score is not staleness — but a provider that has
+/// published nothing at all for a month is a dead feed, and no score from it
+/// should authorize a payment (Trusted Assertions § Replacement: freshness is
+/// judged at the level of the whole set, never per event).
+pub async fn provider_feed_alive(client: &Client, rank_author: &PublicKey) -> bool {
+    let filter = Filter::new()
+        .kind(Kind::Custom(SCORE_KIND))
+        .author(*rank_author)
+        .limit(1);
+    let newest = client
+        .fetch_events(filter)
+        .timeout(Duration::from_secs(15))
+        .await
+        .ok()
+        .and_then(|events| events.into_iter().map(|e| e.created_at).max());
+    feed_is_alive(newest, Timestamp::now())
+}
+
+/// Split out from the network call so the trust rules can be tested.
+pub fn feed_is_alive(newest: Option<Timestamp>, now: Timestamp) -> bool {
+    newest.is_some_and(|at| now.as_secs().saturating_sub(at.as_secs()) <= MAX_FEED_SILENCE_SECONDS)
 }
 
 /// Pick the newest score, then read its rank.
@@ -137,18 +163,16 @@ pub async fn fetch_rank(
 /// one newest event (magic-carpet-v2/src/lib/trust-rank.js:59), so newest wins
 /// here too, with the event id as a deterministic tiebreak.
 ///
-/// A score nobody has refreshed in a month is not evidence of current standing,
-/// so it does not count either.
+/// No age filter here: a TA is current until replaced or deleted, and reading
+/// an old `created_at` as staleness is exactly what the spec forbids. Dead
+/// feeds are handled by `provider_feed_alive`.
 pub fn rank_from_scores(
     events: &[Event],
     rank_author: &PublicKey,
     subject: &PublicKey,
-    now: Timestamp,
 ) -> Option<u64> {
-    let floor = now.as_secs().saturating_sub(MAX_SCORE_AGE_SECONDS);
     events
         .iter()
-        .filter(|event| event.created_at.as_secs() >= floor)
         .filter(|event| rank_from_score_event(event, rank_author, subject).is_some())
         .max_by_key(|event| (event.created_at, event.id.to_hex()))
         .and_then(|event| rank_from_score_event(event, rank_author, subject))
@@ -335,7 +359,7 @@ mod tests {
             vec![new_zero.clone(), old_high.clone()],
         ] {
             assert_eq!(
-                rank_from_scores(&events, &author.public_key(), &subject, now),
+                rank_from_scores(&events, &author.public_key(), &subject),
                 Some(0),
                 "the newest score decides, so a demotion sticks"
             );
@@ -343,16 +367,36 @@ mod tests {
 
         // With only the old score present, it still counts.
         assert_eq!(
-            rank_from_scores(&[old_high], &author.public_key(), &subject, now),
+            rank_from_scores(&[old_high], &author.public_key(), &subject),
             Some(80)
         );
 
-        // Nothing older than the staleness window describes current standing.
-        let ancient = score_event_at(&author, &subject, "90", now - (MAX_SCORE_AGE_SECONDS + 60));
+        // Providers republish only changed scores, so age alone is never
+        // staleness: a TA is current until replaced or deleted. The most
+        // stable claimants have the oldest scores.
+        let ancient = score_event_at(&author, &subject, "90", now - (MAX_FEED_SILENCE_SECONDS + 60));
         assert_eq!(
-            rank_from_scores(&[ancient], &author.public_key(), &subject, now),
-            None
+            rank_from_scores(&[ancient], &author.public_key(), &subject),
+            Some(90)
         );
+    }
+
+    #[test]
+    fn a_provider_is_dead_only_when_the_whole_feed_is_silent() {
+        let now = Timestamp::now();
+        assert!(
+            feed_is_alive(Some(now - 3_600u64), now),
+            "published an hour ago: alive"
+        );
+        assert!(
+            feed_is_alive(Some(now - (MAX_FEED_SILENCE_SECONDS - 60)), now),
+            "just inside the window: alive"
+        );
+        assert!(
+            !feed_is_alive(Some(now - (MAX_FEED_SILENCE_SECONDS + 60)), now),
+            "a month of silence: dead feed"
+        );
+        assert!(!feed_is_alive(None, now), "no events at all: dead feed");
     }
 
     #[test]
