@@ -107,10 +107,13 @@ pub async fn fetch_rank(
     rank_author: &PublicKey,
     subject: &PublicKey,
 ) -> Option<u64> {
+    // The subject lives in the `d` tag — that is what makes a kind-30382
+    // replaceable per subject — so the query filters on `#d`, not `#p`.
+    // Brainstorm publishes no `p` tag at all; a `#p` filter matches nothing.
     let filter = Filter::new()
         .kind(Kind::Custom(SCORE_KIND))
         .author(*rank_author)
-        .pubkey(*subject)
+        .identifier(subject.to_hex())
         .limit(8);
     let events: Vec<Event> = client
         .fetch_events(filter)
@@ -165,11 +168,12 @@ pub fn rank_from_score_event(
         return None;
     }
     // The score must name this subject, otherwise a high rank for someone else
-    // would authorize a payment.
-    let names_subject =
-        event.tags.iter().map(|t| t.as_slice()).any(|t| {
-            t.first().map(String::as_str) == Some("p") && t.get(1) == Some(&subject.to_hex())
-        });
+    // would authorize a payment. Brainstorm names the subject in the `d` tag;
+    // a `p` tag also counts for providers that use it instead.
+    let names_subject = event.tags.iter().map(|t| t.as_slice()).any(|t| {
+        matches!(t.first().map(String::as_str), Some("d") | Some("p"))
+            && t.get(1) == Some(&subject.to_hex())
+    });
     if !names_subject {
         return None;
     }
@@ -282,15 +286,34 @@ mod tests {
     }
 
     fn score_event_at(keys: &Keys, subject: &PublicKey, rank: &str, at: Timestamp) -> Event {
+        // The shape Brainstorm actually publishes: the subject is the `d` tag
+        // and nothing else names it.
         EventBuilder::new(Kind::Custom(SCORE_KIND), "")
             .tags([
                 Tag::parse(vec!["d".to_string(), subject.to_hex()]).unwrap(),
-                Tag::parse(vec!["p".to_string(), subject.to_hex()]).unwrap(),
                 Tag::parse(vec!["rank".to_string(), rank.to_string()]).unwrap(),
             ])
             .custom_created_at(at)
             .finalize(keys)
             .unwrap()
+    }
+
+    #[test]
+    fn a_score_naming_the_subject_only_in_p_still_counts() {
+        let author = Keys::generate();
+        let subject = Keys::generate().public_key();
+        let event = EventBuilder::new(Kind::Custom(SCORE_KIND), "")
+            .tags([
+                Tag::parse(vec!["p".to_string(), subject.to_hex()]).unwrap(),
+                Tag::parse(vec!["rank".to_string(), "7".to_string()]).unwrap(),
+            ])
+            .custom_created_at(Timestamp::now())
+            .finalize(&author)
+            .unwrap();
+        assert_eq!(
+            rank_from_score_event(&event, &author.public_key(), &subject),
+            Some(7)
+        );
     }
 
     #[test]
