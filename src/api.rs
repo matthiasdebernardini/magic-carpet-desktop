@@ -73,6 +73,14 @@ pub struct RawEvent {
     pub content: String,
 }
 
+/// 64 lowercase hex characters — the only shape a Nostr pubkey has on the wire.
+fn is_pubkey_hex(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 impl RawEvent {
     /// The same stable identity `relay::claim_address` reads off a live event,
     /// rebuilt from the API's copy of the claim: the addressable coordinate
@@ -80,6 +88,14 @@ impl RawEvent {
     /// non-empty `d` tag, or it is not a claim.
     fn claim_address(&self) -> Option<String> {
         if self.kind != Some(CLAIM_KIND) {
+            return None;
+        }
+        // The pubkey goes into the address verbatim, and the address is what
+        // the ledger keys a payment on. Uppercase would file one claimant
+        // under two records — the second getting fresh budget — and a stray
+        // `:` would fork the address itself. `relay::claim_address` reads a
+        // parsed `PublicKey`, so only this JSON path needs the check.
+        if !is_pubkey_hex(&self.pubkey) {
             return None;
         }
         let items: Vec<&str> = self
@@ -303,35 +319,59 @@ mod tests {
         assert!(!b.server_auto_pay());
     }
 
+    /// A pubkey has one shape on the wire, and the fixtures use it: the
+    /// derivation now refuses anything else, so a placeholder would make these
+    /// tests pass for the wrong reason.
+    const CLAIMANT: &str = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef";
+
     #[test]
     fn a_payable_claim_without_a_server_address_derives_the_stable_identity() {
-        let raw = r#"{
-            "event": {"id":"a","pubkey":"b","kind":39999,"tags":[["d","x"],["z","39998:aa:list"]],"content":""},
+        let raw = format!(
+            r#"{{
+            "event": {{"id":"a","pubkey":"{CLAIMANT}","kind":39999,"tags":[["d","x"],["z","39998:aa:list"]],"content":""}},
             "paymentStatus": "payable",
             "paymentAmountSats": 10
-        }"#;
-        let claim: Claim = serde_json::from_str(raw).unwrap();
-        assert_eq!(claim.effective_address().as_deref(), Some("39999:b:x"));
+        }}"#
+        );
+        let claim: Claim = serde_json::from_str(&raw).unwrap();
+        assert_eq!(
+            claim.effective_address().as_deref(),
+            Some(format!("39999:{CLAIMANT}:x").as_str())
+        );
+
+        // The address is a ledger key. The same key shouted back in uppercase
+        // would file one claimant under two records, and the second would draw
+        // fresh budget, so it is not a pubkey.
+        let shouty = raw.replace(CLAIMANT, &CLAIMANT.to_uppercase());
+        let claim: Claim = serde_json::from_str(&shouty).unwrap();
+        assert_eq!(claim.effective_address(), None);
     }
 
     #[test]
     fn the_servers_claim_address_wins_when_present() {
-        let raw = r#"{
-            "event": {"id":"a","pubkey":"b","kind":39999,"tags":[["z","39998:aa:list"]],"content":""},
+        let raw = format!(
+            r#"{{
+            "event": {{"id":"a","pubkey":"{CLAIMANT}","kind":39999,"tags":[["d","x"],["z","39998:aa:list"]],"content":""}},
             "claimAddress": "server-said-this",
             "paymentStatus": "payable"
-        }"#;
-        let claim: Claim = serde_json::from_str(raw).unwrap();
-        assert_eq!(claim.effective_address().as_deref(), Some("server-said-this"));
+        }}"#
+        );
+        let claim: Claim = serde_json::from_str(&raw).unwrap();
+        assert_eq!(
+            claim.effective_address().as_deref(),
+            Some("server-said-this")
+        );
     }
 
     #[test]
     fn a_claim_with_two_d_tags_derives_no_address() {
-        let raw = r#"{
-            "event": {"id":"a","pubkey":"b","kind":39999,"tags":[["d","one"],["d","two"]],"content":""},
+        let raw = format!(
+            r#"{{
+            "event": {{"id":"a","pubkey":"{CLAIMANT}","kind":39999,"tags":[["d","one"],["d","two"]],"content":""}},
             "paymentStatus": "payable"
-        }"#;
-        let claim: Claim = serde_json::from_str(raw).unwrap();
+        }}"#
+        );
+        let claim: Claim = serde_json::from_str(&raw).unwrap();
         assert_eq!(claim.effective_address(), None);
     }
 }

@@ -2,6 +2,8 @@
 name = "magic-carpet-desktop"
 version = "0.1.0"
 edition = "2024"
+# std::fs::File::try_lock, the single-instance guard in main.rs.
+rust-version = "1.89"
 license = "MIT"
 description = "Local auto-payer for Magic Carpet bounties. The issuer's nsec never leaves the machine."
 repository = "https://github.com/matthiasdebernardini/magic-carpet-desktop"
