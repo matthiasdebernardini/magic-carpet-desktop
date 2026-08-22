@@ -458,12 +458,12 @@ fn bounty_card<'a>(app: &'a App, bounty: &'a crate::api::Bounty) -> Element<'a, 
 
     let mut card = column![head, meta].spacing(8);
 
-    let listed: Vec<&str> = app
+    let listed: Vec<String> = app
         .claims
         .get(&bounty.id)
         .into_iter()
         .flatten()
-        .filter_map(|c| c.claim_address.as_deref())
+        .filter_map(|c| c.effective_address())
         .collect();
 
     let mut views: Vec<ClaimView> = app
@@ -477,7 +477,7 @@ fn bounty_card<'a>(app: &'a App, bounty: &'a crate::api::Bounty) -> Element<'a, 
     // The API hides claims below its own trust threshold, so anything the
     // relay showed us that the API left out is a gated claim. Say why.
     for (address, seen) in app.seen_claims.get(&bounty.id).into_iter().flatten() {
-        if listed.contains(&address.as_str()) {
+        if listed.contains(address) {
             continue;
         }
         views.push(seen_view(seen, min_rank));
@@ -545,9 +545,8 @@ fn claim_view(app: &App, claim: &crate::api::Claim) -> ClaimView {
         }
     };
     let local = claim
-        .claim_address
-        .as_deref()
-        .and_then(|address| app.ledger.lock().ok()?.get(address).cloned());
+        .effective_address()
+        .and_then(|address| app.ledger.lock().ok()?.get(&address).cloned());
 
     match local {
         Some(record) => {
