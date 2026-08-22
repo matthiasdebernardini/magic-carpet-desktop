@@ -102,7 +102,7 @@ pub async fn pay_claim(
             let server_claim = detail
                 .claims
                 .iter()
-                .find(|c| c.claim_address.as_deref() == Some(claim_address.as_str()))
+                .find(|c| c.effective_address().as_deref() == Some(claim_address.as_str()))
                 .or_else(|| detail.claims.iter().find(|c| c.event.id == claim_event_id));
             match server_claim {
                 Some(c) if c.already_handled() => {

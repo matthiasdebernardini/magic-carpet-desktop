@@ -127,7 +127,7 @@ Then, on the home screen:
   [Trusted Assertions spec](https://github.com/NosFabrica/protocols/blob/main/specs/trusted-assertions.md).
   This app fetches it from the relay and checks the signature itself, so the
   server cannot talk it into paying somebody. The newest score wins, so a
-  demotion sticks, and a score older than 30 days does not count.
+  demotion sticks. Scores are not aged out one by one; the app only checks that the rank author's feed is still alive.
 - **Three gates, all local.** A claim is paid only when its rank clears the
   bounty's minimum, the amount is inside both sat limits, and auto-pay is on —
   the default, until a bounty is paused or the global switch halts everything.
