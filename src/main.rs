@@ -20,11 +20,102 @@ mod ui;
 mod watcher;
 mod zap;
 
+use std::fs::{File, TryLockError};
+use std::path::Path;
+use std::sync::OnceLock;
+
+/// The lock file, held open for the life of the process. Dropping the `File`
+/// releases the lock, so it is parked here rather than in a local.
+static INSTANCE_LOCK: OnceLock<File> = OnceLock::new();
+
+/// What the OS said when we asked to be the only copy.
+enum Instance {
+    /// We hold the lock. The `File` must outlive the process.
+    Only(File),
+    /// Another process holds it.
+    AlreadyRunning,
+    /// The lock could not be taken at all, either way.
+    Unknown(std::io::Error),
+}
+
+/// Take an exclusive lock on a file in the data dir. The OS releases it when
+/// the process ends, so a crash or a `kill -9` cannot leave a stale lock that
+/// keeps the app from ever starting again.
+fn claim_instance(path: &Path) -> Instance {
+    let file = match File::create(path) {
+        Ok(file) => file,
+        Err(error) => return Instance::Unknown(error),
+    };
+    match file.try_lock() {
+        Ok(()) => Instance::Only(file),
+        Err(TryLockError::WouldBlock) => Instance::AlreadyRunning,
+        Err(TryLockError::Error(error)) => Instance::Unknown(error),
+    }
+}
+
 fn main() -> iced::Result {
+    let path = config::data_dir().join("instance.lock");
+    if let Some(parent) = path.parent() {
+        // A missing data dir is the first run, not an error. If the directory
+        // cannot be made, `claim_instance` reports the real reason below.
+        let _ = std::fs::create_dir_all(parent);
+    }
+    match claim_instance(&path) {
+        Instance::Only(file) => {
+            let _ = INSTANCE_LOCK.set(file);
+        }
+        Instance::AlreadyRunning => {
+            // ponytail: no dialog crate is a dependency, so this line only
+            // reaches a terminal or the system log. Started from Finder, the
+            // second copy just does not open.
+            eprintln!("Magic Carpet is already running.");
+            std::process::exit(1);
+        }
+        // The lock catches an accidental second launch; it is not a reason to
+        // refuse to start. Name what went wrong and carry on.
+        Instance::Unknown(error) => {
+            eprintln!(
+                "could not take the single-instance lock at {}: {error}",
+                path.display()
+            );
+        }
+    }
+
     iced::application(app::App::new, app::App::update, app::App::view)
         .title(app::App::title)
         .theme(theme::nocturne())
         .subscription(app::App::subscription)
         .window_size((900.0, 720.0))
         .run()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_second_copy_cannot_take_the_instance_lock() {
+        let path = std::env::temp_dir().join(format!(
+            "magic-carpet-instance-{}.lock",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+
+        let Instance::Only(held) = claim_instance(&path) else {
+            panic!("the first copy must get the lock");
+        };
+        assert!(
+            matches!(claim_instance(&path), Instance::AlreadyRunning),
+            "a second copy must be refused while the first holds the lock"
+        );
+
+        // Closing the file releases the lock, which is how the OS cleans up
+        // after a crash.
+        drop(held);
+        assert!(
+            matches!(claim_instance(&path), Instance::Only(_)),
+            "the lock is free once the holder closes it"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
 }
