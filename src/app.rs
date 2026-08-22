@@ -252,9 +252,11 @@ impl App {
             self.screen,
         );
 
-        let armed_bounties: Vec<String> = self
+        // Auto-pay is on by default now, so the exceptions are what a
+        // "why is this not paying" report needs to name.
+        let paused_bounties: Vec<String> = self
             .config
-            .auto_pay_bounties
+            .auto_pay_paused_bounties
             .iter()
             .map(|id| short8(id))
             .collect();
@@ -269,7 +271,7 @@ impl App {
              - rank author: {}\n\
              - armed (kill switch): {}\n\
              - limits: per payment {} sats, per day {} sats\n\
-             - auto-pay bounties: {} ({})",
+             - paused bounties: {} ({})",
             self.config.npub.as_deref().unwrap_or("none"),
             self.config.lightning_address.as_deref().unwrap_or("none"),
             self.balance_sats
@@ -280,8 +282,8 @@ impl App {
             self.config.auto_pay_enabled,
             self.config.per_payment_limit_sats,
             self.config.daily_limit_sats,
-            armed_bounties.len(),
-            or_none(&armed_bounties.join(", ")),
+            paused_bounties.len(),
+            or_none(&paused_bounties.join(", ")),
         );
 
         let _ = writeln!(out, "\n## Bounties ({})", self.bounties.len());
