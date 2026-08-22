@@ -23,6 +23,13 @@ Privacy & Security, scroll to the blocked-app message, press **Open Anyway**,
 authenticate, then press **Open** in the dialog that follows. The **Open
 Anyway** entry appears only after macOS has blocked a launch attempt.
 
+## Download (Linux)
+
+The release also ships `magic-carpet-desktop-x86_64-unknown-linux-gnu`. It is
+built on Ubuntu 24.04 runners and needs glibc 2.39 or newer — Ubuntu 24.04+ or
+equivalent. On older systems (Ubuntu 22.04 LTS included) the loader refuses to
+start it; build from source instead (below).
+
 ## What it does
 
 1. Holds your Nostr key (nsec) in the OS keychain.
@@ -32,6 +39,13 @@ Anyway** entry appears only after macOS has blocked a launch attempt.
    someone claims one of your bounties.
 4. Checks the claim against the web of trust and your spending limits, then zaps
    the claimant.
+
+The wire formats this app produces and consumes are specified elsewhere: list and
+claim events in the
+[Decentralized Lists NIP](https://github.com/nous-clawds4/tapestry/blob/main/protocols/nips/decentralized-lists.md)
+(deployment conventions live in the tapestry `protocols/` drafts), and rank scores
+in the
+[Trusted Assertions consumer spec](https://github.com/NosFabrica/protocols/blob/main/specs/trusted-assertions.md).
 
 ## Build and run
 
@@ -74,10 +88,15 @@ entry and the balance is unreachable.
 Then, on the home screen:
 
 1. Set the **rank author** — the hex pubkey whose kind-30382 score events decide
-   who is trustworthy. Without one, nothing gets paid.
+   who is trustworthy. Without one, nothing gets paid. The value is the provider
+   your kind-10040 names for `30382:rank` (designation is specified in the
+   [Trusted Assertions spec](https://github.com/NosFabrica/protocols/blob/main/specs/trusted-assertions.md));
+   on the Brainstorm instance that is the service pubkey publishing scores to
+   the instance relay. Paste it as 64 hex characters, not as an npub.
 2. Set your **per-payment** and **per-day** sat limits.
-3. Arm **auto-pay** globally, then arm each bounty you want paid automatically.
-   Both switches must be on. Unchecking the global one halts everything at once.
+3. Auto-pay is **armed by default**, globally and for every bounty — issuing a
+   bounty is already the intent to pay claims on it. Uncheck a bounty to pause
+   just that one; uncheck the global switch to halt everything at once.
 4. Optionally press **write my lightning address to my profile**, which merges
    `lud16` into your existing kind-0 without disturbing your name or picture.
 
@@ -91,13 +110,21 @@ Then, on the home screen:
   moved and the payment is done. The kind-9735 zap receipt is confirmation that
   arrives later, or never — a missing receipt never marks a payment failed.
 - **Trust is verified here, not asserted there.** Rank comes from a signed
-  kind-30382 event. This app fetches it from the relay and checks the signature
-  itself, so the server cannot talk it into paying somebody. The newest score
-  wins, so a demotion sticks, and a score older than 30 days does not count.
+  kind-30382 event whose `d` tag names the claimant, per the
+  [Trusted Assertions spec](https://github.com/NosFabrica/protocols/blob/main/specs/trusted-assertions.md).
+  This app fetches it from the relay and checks the signature itself, so the
+  server cannot talk it into paying somebody. The newest score wins, so a
+  demotion sticks, and a score older than 30 days does not count.
 - **Three gates, all local.** A claim is paid only when its rank clears the
-  bounty's minimum, the amount is inside both sat limits, and auto-pay is armed
-  globally *and* for that bounty. Refused claims appear in the list with their
-  rank and the reason. Nothing is dropped silently.
+  bounty's minimum, the amount is inside both sat limits, and auto-pay is on —
+  the default, until a bounty is paused or the global switch halts everything.
+  Refused claims appear in the list with their rank and the reason. Nothing is
+  dropped silently.
+- **Each item is its own reward.** A claim's identity is its addressable
+  coordinate, `39999:<claimant>:<d>`. Two items by one claimant on one list are
+  two claims; a replaced claim keeps its identity and cannot open a second
+  reward. The identity is derived from the claim event itself, so payment does
+  not depend on the server sending `claimAddress`.
 - **The invoice has to be for the amount that was authorized.** The claimant
   runs the server that mints it, so the BOLT11 is decoded and rejected unless it
   matches to the millisat. An invoice with no amount is rejected too.
