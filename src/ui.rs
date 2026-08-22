@@ -161,7 +161,7 @@ pub fn home(app: &App) -> Element<'_, Message> {
 
 fn bounty_card<'a>(app: &'a App, bounty: &'a crate::api::Bounty) -> Element<'a, Message> {
     let id = bounty.id.clone();
-    let armed = app.config.auto_pay_bounties.contains(&bounty.id);
+    let armed = !app.config.auto_pay_paused_bounties.contains(&bounty.id);
 
     let mut card = column![
         row![

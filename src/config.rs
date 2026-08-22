@@ -38,8 +38,10 @@ pub struct Config {
     pub daily_limit_sats: u64,
     /// Global kill switch. False halts every payment immediately.
     pub auto_pay_enabled: bool,
-    /// Auto-pay is opt-in per bounty. A bounty id absent from this set is off.
-    pub auto_pay_bounties: BTreeSet<String>,
+    /// Auto-pay is on per bounty unless paused here. Issuing a bounty is
+    /// already the intent to pay claims on it, so an id absent from this set
+    /// pays; unchecking a bounty in the UI records the exception.
+    pub auto_pay_paused_bounties: BTreeSet<String>,
     /// The user's own npub. Public, so it belongs here and not in the keychain.
     pub npub: Option<String>,
     /// Lightning address of the connected wallet, for display and kind-0.
@@ -59,8 +61,11 @@ impl Default for Config {
             min_rank_default: 2,
             per_payment_limit_sats: 1_000,
             daily_limit_sats: 5_000,
-            auto_pay_enabled: false,
-            auto_pay_bounties: BTreeSet::new(),
+            // The app exists to pay unattended, so it starts armed. A fresh
+            // install is still gated by the rank-author requirement and the
+            // spending caps, and the kill switch halts everything at once.
+            auto_pay_enabled: true,
+            auto_pay_paused_bounties: BTreeSet::new(),
             npub: None,
             lightning_address: None,
             wallet_username: None,
@@ -70,14 +75,14 @@ impl Default for Config {
 
 impl Config {
     pub fn auto_pay_on(&self, bounty_id: &str) -> bool {
-        self.auto_pay_enabled && self.auto_pay_bounties.contains(bounty_id)
+        self.auto_pay_enabled && !self.auto_pay_paused_bounties.contains(bounty_id)
     }
 
     pub fn toggle_bounty(&mut self, bounty_id: &str, on: bool) {
         if on {
-            self.auto_pay_bounties.insert(bounty_id.to_string());
+            self.auto_pay_paused_bounties.remove(bounty_id);
         } else {
-            self.auto_pay_bounties.remove(bounty_id);
+            self.auto_pay_paused_bounties.insert(bounty_id.to_string());
         }
     }
 
@@ -142,12 +147,15 @@ mod tests {
     }
 
     #[test]
-    fn kill_switch_beats_per_bounty_opt_in() {
+    fn auto_pay_defaults_on_and_pausing_is_the_exception() {
         let mut cfg = Config::default();
+        assert!(cfg.auto_pay_on("b1"), "a fresh install is armed");
+        cfg.toggle_bounty("b1", false);
+        assert!(!cfg.auto_pay_on("b1"), "pausing a bounty sticks");
+        assert!(cfg.auto_pay_on("b2"), "other bounties stay armed");
         cfg.toggle_bounty("b1", true);
-        assert!(!cfg.auto_pay_on("b1"), "kill switch defaults to off");
-        cfg.auto_pay_enabled = true;
-        assert!(cfg.auto_pay_on("b1"));
-        assert!(!cfg.auto_pay_on("b2"), "per-bounty opt-in defaults to off");
+        assert!(cfg.auto_pay_on("b1"), "unpausing restores payment");
+        cfg.auto_pay_enabled = false;
+        assert!(!cfg.auto_pay_on("b2"), "the kill switch still halts everything");
     }
 }
